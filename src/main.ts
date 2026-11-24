@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { ExecutorMessages } from './executor-messages.js';
 import { HostRuntime } from './host-runtime.js';
 import { RestartService } from './restart.js';
-import { DrainStop } from './shutdown.js';
+import { closeResources, DrainStop, exitHost, fatalExitCode } from './shutdown.js';
 import { RemoteDeploymentService } from './remote/deployment.js';
 import { parseTargetRegistry } from './remote/catalog.js';
 import { setRemoteDeploymentHook } from './remote/client.js';
@@ -37,27 +37,39 @@ const log = (text: string): void => {
 let restart: RestartService;
 let host: HostRuntime;
 let closing: Promise<void> | undefined;
+let handlingFatal = false;
 let poll: ReturnType<typeof setInterval> | undefined;
 let deployments: RemoteDeploymentService | undefined;
 let transactionRetention: TransactionRetentionService | undefined;
 let externalServer: ExternalControllerServer | undefined;
 const pidFile = join(config.rootDataDir, 'bridge.pid.json'), stopFile = join(config.rootDataDir, 'stop.request');
 const drainStopFile = join(config.rootDataDir, 'drain-stop.request');
+const reportStopFailure = (error: unknown): void => {
+  const active = [...new Set(process.getActiveResourcesInfo())].sort().join(',');
+  log('STOP_FAILED ' + safeError(error, secrets) + ' active=' + active);
+};
 async function shutdown(planned = false): Promise<void> {
   if (closing) return closing;
   closing = (async () => {
     if (poll) clearInterval(poll);
     setRemoteDeploymentHook(undefined);
-    await transactionRetention?.close().catch(error => log('TRANSACTION_RETENTION_STOP_FAILED ' + safeError(error, secrets)));
-    await deployments?.close();
-    await externalServer?.close();
-    if (!planned) restart?.cancel();
+    host?.beginDrain();
     log(planned ? 'RESTART_STOPPING' : 'STOPPING');
-    try { await host?.close(); log('STOPPED'); }
-    finally {
-      guard.close(); if (existsSync(pidFile)) unlinkSync(pidFile);
+    try {
+      await closeResources([
+        { name: 'transaction retention', close: () => transactionRetention?.close().catch(error => log('TRANSACTION_RETENTION_STOP_FAILED ' + safeError(error, secrets))) },
+        { name: 'remote deployments', close: () => deployments?.close() },
+        { name: 'external server', close: () => externalServer?.close() },
+        { name: 'restart intake', close: () => { if (!planned) restart?.cancel(); } },
+        { name: 'host', close: () => host?.close() },
+      ]);
       if (existsSync(stopFile)) unlinkSync(stopFile);
       if (existsSync(drainStopFile)) unlinkSync(drainStopFile);
+      if (existsSync(pidFile)) unlinkSync(pidFile);
+      guard.close();
+      log('STOPPED');
+    } finally {
+      // Keep the PID proof and instance lock on failure until the host exits.
       if (!planned) restart?.close();
     }
   })();
@@ -94,7 +106,7 @@ try {
   host = new HostRuntime(config, origin => Promise.resolve(restart.request(origin)), log);
   restart = new RestartService(config.rootDataDir, {
     supervised: process.env.BRIDGE_SUPERVISED === '1', beginDrain: () => host.beginDrain(), isIdle: () => host.isIdle(),
-    shutdown: () => shutdown(true), onShutdownComplete: code => { process.exitCode = code; restart.close(); },
+    shutdown: () => shutdown(true), onShutdownComplete: code => { restart.close(); exitHost(code); },
     onPhase: phase => { if (phase !== 'ready') for (const bot of host.bots.values()) void bot.transport.onBridgeLifecycle({ phase }).catch(error => log('LIFECYCLE_FAILED ' + safeError(error, secrets))); },
     onError: error => log('RESTART ' + safeError(error, secrets)),
   });
@@ -158,17 +170,30 @@ try {
   log(`HOST_READY controllers=${[...host.controllers.values()].filter(core=>core.isReady()).length}/${config.controllerConfigs.length} bots=${[...host.bots.values()].filter(bot=>bot.isReady()).length}/${config.configs.length}`);
   transactionRetention = new TransactionRetentionService(config.controllerConfigs.map(c => join(c.contextWorkspace ?? c.workspace, 'bridge-transaction-sync')), log);
   transactionRetention.start();
+  const stopHost = async (): Promise<void> => {
+    await shutdown();
+    if (!handlingFatal) exitHost(0);
+  };
+  const handleStopFailure = (error: unknown): void => { reportStopFailure(error); exitHost(76); };
   const drainStop = new DrainStop({ beginDrain: () => { host.beginDrain(); log('MAINTENANCE_DRAINING'); },
-    isIdle: () => host.isIdle(), shutdown: () => shutdown() });
+    isIdle: () => host.isIdle(), shutdown: stopHost });
   poll = setInterval(() => {
-    const stopping = existsSync(stopFile) ? shutdown() : drainStop.check(existsSync(drainStopFile));
-    void stopping.catch(error => { log('STOP_FAILED ' + safeError(error, secrets)); process.exitCode = 76; });
+    const stopping = existsSync(stopFile) ? stopHost() : drainStop.check(existsSync(drainStopFile));
+    void stopping.catch(handleStopFailure);
   }, 1000);
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) process.on(signal, () => void shutdown().catch(error => { log('STOP_FAILED ' + safeError(error, secrets)); process.exitCode = 76; }));
-  process.on('uncaughtException', error => { log('FATAL ' + safeError(error, secrets)); restart.failed(safeError(error, secrets)); void shutdown().finally(() => { process.exitCode = 76; }); });
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) process.on(signal, () => void stopHost().catch(handleStopFailure));
+  process.on('uncaughtException', error => {
+    const detail = safeError(error, secrets);
+    const frames = error.stack?.split('\n').slice(1, 5).map(frame => frame.trim()).join(' | ');
+    log('FATAL ' + detail + (frames ? ' frames=' + frames : ''));
+    if (handlingFatal) return;
+    handlingFatal = true;
+    try { restart.failed(detail); }
+    catch (failure) { log('RESTART ' + safeError(failure, secrets)); }
+    void fatalExitCode(shutdown, reportStopFailure).then(exitHost);
+  });
   process.on('unhandledRejection', error => log('ERROR ' + safeError(error, secrets)));
 } catch (error) {
   log('START_FAILED ' + safeError(error, secrets));
-  try { await shutdown(); } catch (failure) { log('STOP_FAILED ' + safeError(failure, secrets)); }
-  process.exitCode = 1;
+  exitHost(await fatalExitCode(shutdown, reportStopFailure));
 }

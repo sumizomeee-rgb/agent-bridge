@@ -57,7 +57,7 @@ export function executorRelease(root = projectRoot): Promise<ExecutorRelease> {
     const directory = 'node_modules/' + name, pkg = JSON.parse(readFileSync(join(root, directory, 'package.json'), 'utf8'));
     collect(directory); for (const child of Object.keys(pkg.dependencies ?? {})) include(child);
   };
-  for (const name of ['smol-toml', 'ws', 'https-proxy-agent', 'undici']) include(name);
+  for (const name of ['smol-toml', 'ws', 'https-proxy-agent', 'undici', 'yaml']) include(name);
   for (const path of ['package.json', 'scripts/start-remote-agent.ps1', 'scripts/remote-update-helper.mjs', 'scripts/update-remote-agent.ps1', 'scripts/migrate-session-homes.mjs', 'scripts/migrate-native-sessions.mjs', 'scripts/install-native-session-runtime.ps1'])
     files.set(path, hash(readFileSync(join(root, path))));
   files.set('scripts/message-controller.ps1', hash(readFileSync(join(root, 'scripts/message-controller.ps1'))));

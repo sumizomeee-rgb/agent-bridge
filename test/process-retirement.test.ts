@@ -78,6 +78,17 @@ test('completed Windows launcher retires inherited stdio without killing or brea
   } finally { await f.cleanup(); }
 });
 
+test('a reset on the diagnostic pipe preserves stdout and normal retirement', async () => {
+  const f = fixture();
+  try {
+    const reset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    f.transport.child.stderr.emit('error', reset);
+    await f.report;
+    await f.transport.stop(true);
+    assert.equal(f.transport.confirmStopped(), true);
+  } finally { await f.cleanup(); }
+});
+
 test('graceful completion allows a real 1.5 second EOF shutdown delay without force or an uncertain result', async () => {
   const f = fixture({ exitDelay: 1500 });
   try {

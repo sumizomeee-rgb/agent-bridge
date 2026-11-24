@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { workspaceFile } from '../workspace-layout.js';
 import { isAbsolute, join, win32, posix } from 'node:path';
 import { isObject } from '../agents/process.js';
-import type { AgentAdapter, AgentCommand, AgentName, BridgeConfig } from '../types.js';
+import { isWorkerAgent, workerAgents, type AgentAdapter, type AgentCommand, type AgentName, type BridgeConfig, type WorkerAgentName, type WorkerAdapter } from '../types.js';
 import type { ExecutionTargetBinding, RemoteHandoff, RemoteTargetRegistration, TargetSummary } from './types.js';
 import { RemoteAgentAdapter, type RemoteAdapterOptions } from './adapter.js';
 import { listPresets } from '../presets/registry.js';
@@ -38,9 +38,9 @@ export function parseTargetRegistry(raw: unknown): RemoteTargetRegistration[] {
     const sshConfig = string(value.sshConfig, 'SSH 配置'); if (!isAbsolute(sshConfig)) throw new Error('SSH 配置必须为此桥电脑上的绝对路径。');
     const alias = string(value.alias, 'SSH 别名'); if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(alias)) throw new Error('SSH 别名无效。');
     const expectedHostname = string(value.expectedHostname, '电脑名称'); if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,200}$/.test(expectedHostname)) throw new Error('登记的电脑名称无效。');
-    if (!isObject(value.engines) || !Object.keys(value.engines).length || Object.keys(value.engines).some(name => name !== 'codex' && name !== 'claude')) throw new Error('远端登记的 engines 无效。');
+    if (!isObject(value.engines) || !Object.keys(value.engines).length || Object.keys(value.engines).some(name => !isWorkerAgent(name))) throw new Error('远端登记的 engines 无效。');
     const engines: RemoteTargetRegistration['engines'] = {};
-    for (const agent of ['codex', 'claude'] as const) {
+    for (const agent of workerAgents) {
       const engine = value.engines[agent]; if (engine == null) continue;
       if (!isObject(engine)) throw new Error('远端引擎格式无效。');
       engines[agent] = { agentCommand: command(engine.agentCommand), defaultCwd: remoteAbsolute(engine.defaultCwd, '远端默认目录') };
@@ -88,11 +88,12 @@ export class TargetCatalogService {
   async listTargets(workspace: string, refresh = false): Promise<TargetSummary[]> {
     return [{ id: 'local', label: '当前桥电脑', transport: 'local', engines: ['codex', 'claude'], availability: 'local' },
       ...(await this.registrations(workspace, refresh)).map(value => ({ id: value.id, label: value.label, transport: 'ssh' as const,
-        expectedHostname: value.expectedHostname, engines: Object.keys(value.engines) as AgentName[], availability: 'registered' as const }))];
+        expectedHostname: value.expectedHostname, engines: Object.keys(value.engines) as WorkerAgentName[], availability: 'registered' as const }))];
   }
-  async resolveTarget(workspace: string, id: string, agent: AgentName, cwd?: string): Promise<ExecutionTargetBinding> {
-    if (agent !== 'codex' && agent !== 'claude') throw new Error('引擎名称无效。');
+  async resolveTarget(workspace: string, id: string, agent: WorkerAgentName, cwd?: string): Promise<ExecutionTargetBinding> {
+    if (!isWorkerAgent(agent)) throw new Error('引擎名称无效。');
     if (id === 'local') {
+      if (agent === 'dsh') throw new Error('桥电脑未登记 DSH。');
       const localCwd = cwd ?? workspace; if (!isAbsolute(localCwd) || !(await stat(localCwd)).isDirectory()) throw new Error('本机工作目录无效。');
       return { id: 'local', label: '当前桥电脑', transport: 'local', agent, agentCommand: this.config.commands[agent], cwd: localCwd };
     }
@@ -113,18 +114,21 @@ export class TargetCatalogService {
       : await this.presetRuntime.describe(preset.profileId, preset.revision, preset.agent, preset.model);
     return { ...target, preset: { id: preset.id, targetId: target.id, ...description } };
   }
-  adapterFor(binding: ExecutionTargetBinding): AgentAdapter {
+  adapterFor(binding: ExecutionTargetBinding): WorkerAdapter {
+    const agent = binding.agent;
     if (binding.preset && binding.transport === 'local') {
+      if (agent === 'dsh') throw new Error('桥电脑未登记 DSH。');
       const key = fingerprint(binding); let adapter = this.presets.get(key);
       if (!adapter) { adapter = new PresetAgentAdapter(this.presetRuntime, binding.preset, binding.agentCommand, agentEnvironment(this.config), undefined, binding.sessionVisibility); this.presets.set(key, adapter); }
-      return this.ownedLocalAdapter(`preset:${key}`, adapter, binding.agent);
+      return this.ownedLocalAdapter(`preset:${key}`, adapter, agent);
     }
     if (binding.transport === 'local') {
+      if (agent === 'dsh') throw new Error('桥电脑未登记 DSH。');
       const key = `${binding.agent}:${binding.sessionVisibility ?? 'legacy'}`;
       let wrapper = this.local.get(key); if (wrapper) return wrapper;
-      const adapter = binding.sessionVisibility === undefined ? this.localAdapters[binding.agent]
-        : new WorkerSessionAdapter(this.workerSessions, binding.agent, binding.sessionVisibility, binding.agentCommand, agentEnvironment(this.config));
-      return this.ownedLocalAdapter(key, adapter, binding.agent);
+      const adapter = binding.sessionVisibility === undefined ? this.localAdapters[agent]
+        : new WorkerSessionAdapter(this.workerSessions, agent, binding.sessionVisibility, binding.agentCommand, agentEnvironment(this.config));
+      return this.ownedLocalAdapter(key, adapter, agent);
     }
     const key = fingerprint(binding); let adapter = this.remote.get(key);
     if (!adapter) { adapter = new RemoteAgentAdapter(binding, this.config, this.options); this.remote.set(key, adapter); } return adapter;
@@ -157,6 +161,7 @@ export class TargetCatalogService {
     if (!allowed.includes(userId)) throw new Error('用户未获此电脑原生会话历史的访问权限。');
   }
   async listNativeSessions(binding: ExecutionTargetBinding, userId: string, query: Omit<NativeSessionQuery, 'agent' | 'userId'>): Promise<NativeSessionPage> {
+    if (binding.agent === 'dsh') throw new Error('DSH 无法列出桥外历史。');
     return binding.transport === 'ssh' ? (this.adapterFor(binding) as RemoteAgentAdapter).listNativeSessions(userId, query)
       : this.nativeSessions.list({ ...query, userId, agent: binding.agent });
   }
@@ -174,7 +179,7 @@ export class TargetCatalogService {
     for (const target of targets) {
       const item: ComputerOverview = { targetId: target.id, label: target.label, transport: target.transport, connection: 'unknown', checkedAt: new Date().toISOString(), agents: target.engines.map(agent => ({ agent, cli: 'unknown' })) };
       if (target.transport === 'local') {
-        item.connection = 'connected'; item.agents = target.engines.map(agent => ({ agent, cli: existsSync(this.config.commands[agent].command) && this.config.commands[agent].args.filter(arg => isAbsolute(arg) && /\.(?:js|mjs|cjs)$/i.test(arg)).every(arg => existsSync(arg)) ? 'ready' : 'unavailable' }));
+        item.connection = 'connected'; item.agents = target.engines.filter((agent): agent is AgentName => agent !== 'dsh').map(agent => ({ agent, cli: existsSync(this.config.commands[agent].command) && this.config.commands[agent].args.filter(arg => isAbsolute(arg) && /\.(?:js|mjs|cjs)$/i.test(arg)).every(arg => existsSync(arg)) ? 'ready' : 'unavailable' }));
       } else {
         try {
           const binding = await this.resolveTarget(workspace, target.id, target.engines[0]!);

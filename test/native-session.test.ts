@@ -19,14 +19,16 @@ test('native source rewrite preserves every history byte offset and message body
   assert.ok(transformed.subarray(original.indexOf(10)).equals(original.subarray(original.indexOf(10))));
 });
 
-test('standalone launch retains preset overrides and rejects unsupported flags instead of dropping them', t => {
+test('managed launch sets worker source and passes server arguments directly', t => {
   const root=mkdtempSync(join(tmpdir(),'native-launch-')); t.after(()=>rmSync(root,{recursive:true,force:true}));
   const binary=join(root,'server.exe');writeFileSync(binary,'fixture');
-  const env={BRIDGE_SESSION_SOURCE:'mcp',BRIDGE_CODEX_APP_SERVER:binary};
-  const launch=codexSessionLaunch({command:'node',args:['codex.js','-c','model_provider="preset"']},['app-server','--listen','stdio://'],env);
-  assert.equal(launch.command.command,binary);assert.deepEqual(launch.command.args,['-c','model_provider="preset"']);
-  assert.deepEqual(launch.args,['--session-source','app-server','--listen','stdio://']);
-  assert.throws(()=>codexSessionLaunch({command:'codex',args:['--unsupported']},['app-server'],env),/不支持/);
+  const env={BRIDGE_CODEX_APP_SERVER:binary};
+  const args=['--listen','stdio://','-c','model_provider="preset"'];
+  for (const [source, prefix] of [['mcp',['--session-source','app-server']], ['cli',['--session-source','cli']], [undefined,[]]] as const) {
+    const launch=codexSessionLaunch(args,{...env,BRIDGE_SESSION_SOURCE:source});
+    assert.deepEqual(launch.command,{command:binary,args:[]});
+    assert.deepEqual(launch.args,[...prefix,...args]);
+  }
 });
 
 function fixture(t: test.TestContext) {

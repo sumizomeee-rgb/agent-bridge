@@ -63,7 +63,7 @@ for (const phase of ['committed', 'prepared'] as const) test(`v3 ${phase}切换�
       invoke: (_turn, _name, args, _id, delegate) => delegate(args), pauseGroup() {}, resumeGroup() {}, requestRestart: async () => ({}), isDraining: () => false };
     const dependencies: ControllerCoreDependencies = { createExecutionAdapters: () => execution, createControllerAdapters: () => controllers, createExternalAdapter: fake,
       createExecutorMessages: () => new ExecutorMessages(projectRoot, join(root, 'isolated-user-home')),
-      createTargetCatalog: () => ({ async listTargets() { return []; }, async resolveTarget() { throw new Error('no execution during recovery'); }, adapterFor: binding => execution[binding.agent],
+      createTargetCatalog: () => ({ async listTargets() { return []; }, async resolveTarget() { throw new Error('no execution during recovery'); }, adapterFor: binding => { if (binding.agent === 'dsh') throw new Error('DSH is not registered'); return execution[binding.agent]; },
         async computerOverview() { return []; }, async handoff() { throw new Error('no remote handoff'); }, async close() {} }) };
     core = new ControllerCore(config, hooks, undefined, dependencies); await core.recover();
     assert.equal(core.manager.currentConversation(userId)!.id, active); assert.equal(core.manager.currentConversation(userId)!.userId, userId); assert.equal(nativeCalls, 0);

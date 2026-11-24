@@ -15,6 +15,20 @@ export class DrainStop {
   }
 }
 
+/** A confirmed fatal shutdown can be retried by the supervisor. */
+export async function fatalExitCode(shutdown: () => Promise<void>, onFailure: (error: unknown) => void): Promise<1 | 76> {
+  try { await shutdown(); }
+  catch (error) { onFailure(error); return 76; }
+  return 1;
+}
+
+/** Exit only after the orchestrator has finished close attempts and written its evidence. */
+export function exitHost(code: number): void {
+  if (process.exitCode === 76) return;
+  process.exitCode = code;
+  setImmediate(() => process.exit(Number(process.exitCode ?? code)));
+}
+
 export interface ShutdownStep { name: string; close: () => void | Promise<void> }
 
 /** Finish every cleanup step, but never mistake a failed process close for success. */

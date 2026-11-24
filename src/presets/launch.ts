@@ -30,6 +30,9 @@ export async function preparePresetLaunch(profile: LaunchProfile, binding: Prese
         [`model_providers.${provider}.env_key`]: 'BRIDGE_PRESET_API_KEY', [`model_providers.${provider}.requires_openai_auth`]: false,
         [`model_providers.${provider}.wire_api`]: 'responses', check_for_update_on_startup: false };
       for (const [name, value] of Object.entries(values)) command.args.push('-c', `${name}=${JSON.stringify(value)}`);
+    } else if (binding.agent === 'dsh') {
+      env.BRIDGE_DSH_API_KEY = key;
+      if (relay) env.NODE_USE_ENV_PROXY = '1';
     } else {
       env.ANTHROPIC_BASE_URL = profile.baseUrl;
       env[credential.authToken ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY'] = key;

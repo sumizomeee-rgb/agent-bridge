@@ -6,7 +6,7 @@ import { createEffortReporter, effortCapabilityForModel, isEffortLevel, normaliz
 import type { AgentAdapter, AgentCommand, AgentModelInfo, AgentResult, AgentTurn, AgentSupplement, SteerResult } from '../types.js';
 import { abortError, deferred, isObject, JsonLineProcess, JsonRpcClient, JsonRpcError, processStopFailure, retireCompletedTurn, safeError, type JsonObject, type RpcTransport } from './process.js';
 
-/** App-server v2 stdio protocol, verified against Codex rust-v0.160.0. */
+/** Codex app-server v2 stdio protocol. */
 export class CodexAdapter implements AgentAdapter {
   private readonly active = new Map<string, () => Promise<void>>();
   private readonly executions = new Map<string, RpcTransport>();
@@ -17,23 +17,27 @@ export class CodexAdapter implements AgentAdapter {
   private closed = false;
   private readonly metadata = new MetadataProbes();
 
-  constructor(private readonly command: AgentCommand, private readonly env: NodeJS.ProcessEnv,
+  constructor(private readonly fixtureCommand: AgentCommand | null, private readonly env: NodeJS.ProcessEnv,
     private readonly transportFactory: (command: AgentCommand, args: string[], cwd: string, env: NodeJS.ProcessEnv) => RpcTransport =
       (command, args, cwd, env) => new JsonLineProcess(command, args, cwd, env)) {}
 
-  private createTransport(command: AgentCommand, args: string[], cwd: string, env: NodeJS.ProcessEnv): RpcTransport {
-    const launch = codexSessionLaunch(command, args, env);
+  static managed(env: NodeJS.ProcessEnv, transportFactory?: (command: AgentCommand, args: string[], cwd: string, env: NodeJS.ProcessEnv) => RpcTransport): CodexAdapter {
+    return new CodexAdapter(null, env, transportFactory);
+  }
+
+  private createTransport(args: string[], cwd: string, env: NodeJS.ProcessEnv): RpcTransport {
+    const launch = this.fixtureCommand ? { command: this.fixtureCommand, args: ['app-server', ...args] } : codexSessionLaunch(args, env);
     return this.transportFactory(launch.command, launch.args, cwd, env);
   }
 
   async getModelInfo(cwd: string): Promise<AgentModelInfo> {
     if (this.closed) throw new Error('Codex 适配器已关闭。');
-    await ensureNativeAppServer(this.env);
+    if (!this.fixtureCommand) await ensureNativeAppServer(this.env);
     const priorRetirement = this.metadata.prepare(); if (priorRetirement) await priorRetirement;
     // 元数据查询不需要用户 MCP、hooks 或其他工具；认证与模型路由保留在独立临时 home。
     const readonly = readOnlyRuntime('codex', this.env);
     let transport: RpcTransport;
-    try { transport = this.createTransport(this.command, ['app-server', '--listen', 'stdio://', ...readonly.args], cwd, readonly.env); }
+    try { transport = this.createTransport(['--listen', 'stdio://', ...readonly.args], cwd, readonly.env); }
     catch (error) { readonly.cleanup(); throw error; }
     this.metadata.track(transport, readonly.cleanup);
     const rpc = new JsonRpcClient(transport);
@@ -55,7 +59,7 @@ export class CodexAdapter implements AgentAdapter {
   async run(turn: AgentTurn): Promise<AgentResult> {
     if (this.closed) throw new Error('Codex 适配器已关闭。');
     if (turn.signal.aborted) throw abortError();
-    await ensureNativeAppServer(this.env);
+    if (!this.fixtureCommand) await ensureNativeAppServer(this.env);
     turn = await resolveDefaultModel(this, turn);
     const effort = selectedEffort(turn);
     const capability = effort ? await validateEffort(this, turn.conversation, effort)
@@ -79,7 +83,7 @@ export class CodexAdapter implements AgentAdapter {
     if (turn.readOnly && (turn.conversation.nativeId || turn.taskContextPath)) throw new Error('只读摘要必须使用独立的新会话且不能持有任务登记权限。');
     const readonly = turn.readOnly ? readOnlyRuntime('codex', this.env) : undefined;
     let transport: RpcTransport;
-    try { transport = this.createTransport(this.command, ['app-server', '--listen', 'stdio://', ...(readonly?.args ?? [])], turn.conversation.cwd,
+    try { transport = this.createTransport(['--listen', 'stdio://', ...(readonly?.args ?? [])], turn.conversation.cwd,
       readonly?.env ?? { ...this.env, ...(turn.taskContextPath ? { BRIDGE_TASK_CONTEXT: turn.taskContextPath } : {}) }); }
     catch (error) { readonly?.cleanup(); throw error; }
     const rpc = new JsonRpcClient(transport);
@@ -294,7 +298,7 @@ export class CodexAdapter implements AgentAdapter {
           this.executions.delete(conversationId); this.retirements.delete(conversationId);
           this.retirementCleanups.get(conversationId)?.(); this.retirementCleanups.delete(conversationId);
         };
-        if (success && nativeResult && !cancelled) retireCompletedTurn(transport, nativeResult, released);
+        if (success && nativeResult && !cancelled) retireCompletedTurn(transport, nativeResult, released, turn.onRetirementFailure);
         else { if (cancelling) await cancelling; else await transport.stop(terminalReceipt); released(); }
       } catch (error) { throw processStopFailure(error, nativeResult); }
       finally {

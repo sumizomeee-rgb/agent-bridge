@@ -48,7 +48,7 @@ test('native session source is resolved before an injected executor process trac
   const root=mkdtempSync(join(tmpdir(),'tracked-native-launch-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
   const binary=join(root,'codex-app-server.exe');writeFileSync(binary,'fixture');mkdirSync(join(root,'native'));
   const transport=new Transport();let launched=false;
-  const adapter=new CodexAdapter({command:'node',args:['codex.js']},{BRIDGE_SESSION_SOURCE:'mcp',BRIDGE_CODEX_APP_SERVER:binary,CODEX_HOME:join(root,'native'),CODEX_SQLITE_HOME:join(root,'native')},(command,args)=>{
+  const adapter=CodexAdapter.managed({BRIDGE_SESSION_SOURCE:'mcp',BRIDGE_CODEX_APP_SERVER:binary,CODEX_HOME:join(root,'native'),CODEX_SQLITE_HOME:join(root,'native')},(command,args)=>{
     assert.equal(command.command,binary);assert.deepEqual(args.slice(0,2),['--session-source','app-server']);assert.equal(args.includes('app-server'),true);assert.equal(args[0]==='app-server',false);launched=true;return transport;
   });
   let ready!:()=>void;const started=new Promise<void>(r=>ready=r);

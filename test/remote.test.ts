@@ -17,6 +17,26 @@ import { collectOutgoingAttachments } from '../src/artifacts.js';
 
 const tick = async () => { await new Promise<void>(resolve => setImmediate(resolve)); };
 
+test('query reconciles an ended persisted CLI after a raced cancellation without resolving the task', async t => {
+  const f = fixture();
+  t.after(async () => { await f.adapter.close(); await f.daemon.close(); });
+  const request = f.request();
+  f.daemon.store.create(request);
+  const pid = 2_147_483_647;
+  f.daemon.store.process({ dispatchId: request.dispatchId, pid, identity: 'recorded-host-identity', closed: false });
+  const evidence = { pid, graceful: false, exitObserved: true, exitCode: 1, signalCode: null, closeObserved: false,
+    taskkillAttempted: true, taskkillExitCode: 255, durationMs: 1, phaseMs: {}, completion: 'unconfirmed' as const };
+  f.daemon.store.update(request.dispatchId, { status: 'uncertain', stopped: false, stopEvidence: evidence });
+  const query = async () => await f.daemon.handle('query', { dispatchId: request.dispatchId }) as RemoteJob;
+  assert.equal((await query()).stopped, false);
+  f.daemon.store.update(request.dispatchId, { stopEvidence: { ...evidence, closeObserved: true } });
+  const result = await query();
+  assert.equal(result.stopped, true);
+  assert.equal(result.status, 'uncertain');
+  assert.equal(result.result, undefined);
+  assert.equal(f.natives.length, 0);
+});
+
 test('controller failure recovery crosses the real remote adapter and daemon continuation guards', async () => {
   const { ControllerRuntime } = await import('../src/controller/runtime.js');
   const { TaskRegistry } = await import('../src/tasks.js');

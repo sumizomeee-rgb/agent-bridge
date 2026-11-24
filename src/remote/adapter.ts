@@ -3,7 +3,7 @@ import { stopEvidenceFromError } from '../agents/process.js';
 import { readFile, lstat, mkdir, writeFile } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { createHash } from 'node:crypto';
-import type { Conversation, AgentAdapter, AgentInput, AgentModelInfo, AgentResult, AgentSupplement, AgentTurn, AgentName, BridgeConfig, SteerResult } from '../types.js';
+import type { Conversation, WorkerAdapter, AgentInput, AgentModelInfo, AgentResult, AgentSupplement, WorkerTurn, WorkerAgentName, BridgeConfig, SteerResult, StoppedDispatch } from '../types.js';
 import type { ExecutionTargetBinding, RemoteClient, RemoteDispatch, RemoteJob } from './types.js';
 import { RemoteDispatchUncertain, RemoteArtifactTransferError, RemoteResultUncertain } from './types.js';
 import { PresetResultUnknown } from '../presets/runtime.js';
@@ -12,7 +12,7 @@ import { SshRemoteClient } from './client.js';
 import type { NativeSessionAdoption, NativeSessionAdoptArgs, NativeSessionPage, NativeSessionQuery, NativeSessionRead, NativeSessionReadOptions, NativeSessionRef } from '../native-sessions.js';
 
 export interface RemoteAdapterOptions { clientFactory?: (binding: ExecutionTargetBinding) => RemoteClient; pollMs?: number; reconnectDeadlineMs?: number; reconnectDelayMs?: number }
-export class RemoteAgentAdapter implements AgentAdapter {
+export class RemoteAgentAdapter implements WorkerAdapter {
   private client: RemoteClient | null = null;
   private reconnecting: Promise<void> | null = null;
   private readonly jobs = new Map<string, { dispatchId: string; submitted: boolean; cancelled: boolean }>();
@@ -40,7 +40,7 @@ export class RemoteAgentAdapter implements AgentAdapter {
     if (hello.version !== 1 || typeof hello.hostname !== 'string' || hello.hostname.toLowerCase() !== this.binding.expectedHostname!.toLowerCase()
       || !Array.isArray(hello.engines) || !hello.engines.includes(this.binding.agent)) throw Object.assign(new Error('目标电脑名称、协议版本或引擎与登记不一致。'), { code: 'REMOTE_REJECTED' });
   }
-  async describePreset(profileId: string, revision: number, agent: AgentName, model: string): Promise<Pick<PresetBinding, 'profileId' | 'revision' | 'agent' | 'model' | 'fingerprint'>> {
+  async describePreset(profileId: string, revision: number, agent: WorkerAgentName, model: string): Promise<Pick<PresetBinding, 'profileId' | 'revision' | 'agent' | 'model' | 'fingerprint'>> {
     await this.validate(); return this.connection().request('preset/describe', { profileId, revision, agent, model });
   }
   async probeEntries(): Promise<{ cliEntries?: Record<string, 'ready' | 'unavailable'> }> {
@@ -119,7 +119,7 @@ export class RemoteAgentAdapter implements AgentAdapter {
     for (const item of input) output.push(item.type === 'text' ? item : { type: 'localImage', path: await this.image(item.path) });
     return output;
   }
-  async run(turn: AgentTurn): Promise<AgentResult> {
+  async run(turn: WorkerTurn): Promise<AgentResult> {
     if (!turn.dispatchId) throw new Error('远端任务必须带持久派发编号。');
     if (this.jobs.has(turn.conversation.id)) throw new Error('此远端子会话已有执行连接。');
     const execution = { dispatchId: turn.dispatchId, submitted: turn.recovering === true, cancelled: false };
@@ -165,8 +165,7 @@ export class RemoteAgentAdapter implements AgentAdapter {
           turn.onActivity?.({ ...job.progress.lastActivity, snapshot: job.progress });
         }
         if (job.status === 'completed' && job.result) {
-          try { return { ...await this.download(job), processStopped: job.stopped === true,
-            ...(job.stopEvidence ? { stopEvidence: job.stopEvidence } : {}), ...(job.cleanupError ? { cleanupError: job.cleanupError } : {}) }; }
+          try { return await this.completedResult(job); }
           catch (error) { throw new RemoteArtifactTransferError({ ...job.result, processStopped: job.stopped === true }, error instanceof Error ? error.message : '产物传输错误'); }
         }
         if (job.status === 'uncertain') {
@@ -188,7 +187,11 @@ export class RemoteAgentAdapter implements AgentAdapter {
       throw error;
     } finally { this.jobs.delete(turn.conversation.id); }
   }
-  private async download(job: RemoteJob): Promise<AgentResult> {
+  private async completedResult(job: RemoteJob, reconnect = true): Promise<AgentResult> {
+    return { ...await this.download(job, reconnect), processStopped: job.stopped === true,
+      ...(job.stopEvidence ? { stopEvidence: job.stopEvidence } : {}), ...(job.cleanupError ? { cleanupError: job.cleanupError } : {}) };
+  }
+  private async download(job: RemoteJob, reconnect: boolean): Promise<AgentResult> {
     const directory = join(this.config.dataDir, 'outgoing', 'remote', this.binding.id, job.dispatchId); await mkdir(directory, { recursive: true });
     const declarations: string[] = [];
     const artifacts = job.artifacts ?? [];
@@ -198,7 +201,10 @@ export class RemoteAgentAdapter implements AgentAdapter {
         || artifact.filename !== basename(artifact.filename) || /[\x00-\x1f<>:"/\\|?*]/.test(artifact.filename) || !/^[A-Za-z0-9_-]{1,100}$/.test(artifact.id)) throw new Error('远端声明的产物无效。');
       const chunks: Buffer[] = []; let offset = 0;
       while (offset < artifact.size) {
-        const result = await this.retryRead<{ data: string; offset: number; complete: boolean }>('artifact', { dispatchId: job.dispatchId, artifactId: artifact.id, offset });
+        const args = { dispatchId: job.dispatchId, artifactId: artifact.id, offset };
+        type ArtifactChunk = { data: string; offset: number; complete: boolean };
+        const result = reconnect ? await this.retryRead<ArtifactChunk>('artifact', args)
+          : await this.connection().request<ArtifactChunk>('artifact', args);
         const data = Buffer.from(result.data, 'base64'); if (result.offset !== offset + data.length || !data.length || result.offset > artifact.size) throw new Error('远端产物下载位置无效。');
         chunks.push(data); offset = result.offset;
       }
@@ -237,16 +243,34 @@ export class RemoteAgentAdapter implements AgentAdapter {
     await this.validate(); await this.connection().request('preset/pin', { preset: this.binding.preset, workerId, nativeId, ...(this.binding.sessionVisibility ? { sessionVisibility: this.binding.sessionVisibility } : {}) });
   }
   async getModelInfo(cwd: string, context?: Pick<Conversation, 'id' | 'nativeId'>): Promise<AgentModelInfo> { await this.validate(); return this.connection().request<AgentModelInfo>('models', { agent: this.binding.agent, cwd, ...(this.binding.preset ? { preset: this.binding.preset } : {}), ...(this.binding.sessionVisibility ? { sessionVisibility: this.binding.sessionVisibility } : {}), ...(context ? { context } : {}) }); }
-  async confirmStopped(conversationId: string, dispatchId = this.lastDispatch.get(conversationId)): Promise<boolean> {
-    if (!dispatchId || this.closed) return false;
+  private async stoppedDispatch(conversationId: string, dispatchId: string, onFailure?: WorkerTurn['onRetirementFailure']): Promise<RemoteJob | null> {
+    if (this.closed) return null;
+    const client = this.connection();
     try {
-      // A single read, no dispatch, cancellation or long reconnect loop.
-      const job = await this.connection().request<RemoteJob>('query', { dispatchId });
-      return job.dispatchId === dispatchId && job.workerId === conversationId && job.stopped === true && ['completed', 'failed', 'cancelled', 'uncertain'].includes(job.status);
+      const job = await client.request<RemoteJob>('query', { dispatchId });
+      if (job.dispatchId !== dispatchId || job.workerId !== conversationId) return null;
+      if (job.stopped !== true && job.result && typeof job.cleanupError === 'string' && job.cleanupError.length)
+        onFailure?.({ cleanupError: job.cleanupError, stopEvidence: stopEvidenceFromError(job) });
+      return job.stopped === true && ['completed', 'failed', 'cancelled', 'uncertain'].includes(job.status) ? job : null;
     } catch {
-      // A later scheduled check gets a fresh SSH connection; do not poison it forever.
-      const previous = this.client; this.client = null; void previous?.close().catch(() => {}); return false;
+      // The next scheduled check opens a fresh tunnel without resubmitting the job.
+      if (this.client === client) { this.client = null; void client.close().catch(() => {}); }
+      return null;
     }
+  }
+  async confirmStopped(conversationId: string, dispatchId = this.lastDispatch.get(conversationId), onFailure?: WorkerTurn['onRetirementFailure']): Promise<boolean> {
+    return !!dispatchId && !!await this.stoppedDispatch(conversationId, dispatchId, onFailure);
+  }
+  async observeStoppedDispatch(conversationId: string, dispatchId: string): Promise<StoppedDispatch | null> {
+    const job = await this.stoppedDispatch(conversationId, dispatchId);
+    if (!job) return null;
+    if (job.status === 'completed' && job.result) {
+      if (job.nativeId && job.nativeId !== job.result.nativeId) return null;
+      return { status: 'completed', result: await this.completedResult(job, false) };
+    }
+    if (job.status === 'failed' || job.status === 'cancelled')
+      return { status: job.status, message: job.error ?? (job.status === 'failed' ? '远端任务失败。' : '远端任务已取消。') };
+    return { status: 'uncertain' };
   }
   async handoff(nativeId: string, cwd: string): Promise<{ resumeCommand?: string }> { await this.validate(); return this.connection().request('handoff', { nativeId, cwd, agent: this.binding.agent }); }
   /** Closing an SSH transport detaches only; the independently hosted native task survives. */

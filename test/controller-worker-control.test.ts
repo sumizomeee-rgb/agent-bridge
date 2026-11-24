@@ -62,7 +62,7 @@ function setup() {
   const counts: WorkCounts[] = [], errors: unknown[] = [];
   const catalog: ControllerTargetCatalog = {
     async listTargets() { return []; },
-    async resolveTarget(_workspace, targetId, agent, cwd) { return { id: targetId, label: targetId === 'local' ? 'laptop' : 'workstation',
+    async resolveTarget(_workspace, targetId, agent, cwd) { if (agent === 'dsh') throw new Error('DSH is not registered'); return { id: targetId, label: targetId === 'local' ? 'laptop' : 'workstation',
       transport: targetId === 'local' ? 'local' : 'ssh', agent, agentCommand: config.commands[agent], cwd: cwd ?? dir }; },
     adapterFor(binding) { return binding.agent === 'codex' ? codex : claude; },
     async handoff(binding, nativeId, cwd, agent) { return { targetId: binding.id, nativeId, cwd, agent, stopped: true,

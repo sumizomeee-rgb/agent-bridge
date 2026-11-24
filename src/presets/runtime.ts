@@ -5,9 +5,12 @@ import { join, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { isObject, abortError, completedResultFromError, processStopFailure, stopEvidenceFromError, type AgentStopEvidence } from '../agents/process.js';
 import { isModelId } from '../config.js';
+import { dshSessionOverlay } from '../agents/dsh.js';
+import { selectedEffort } from '../effort.js';
+import { isWorkerAgent } from '../types.js';
 import { CodexAdapter } from '../agents/codex.js';
 import { ClaudeAdapter } from '../agents/claude.js';
-import type { Conversation, AgentAdapter, SessionVisibility, AgentCommand, AgentName, AgentResult, AgentTurn, AgentSupplement, SteerResult } from '../types.js';
+import type { Conversation, WorkerAdapter, SessionVisibility, AgentCommand, WorkerAgentName, AgentResult, WorkerTurn, AgentSupplement, SteerResult } from '../types.js';
 import { presetId, readPrivateJson } from './registry.js';
 import { readMaterials } from './materials.js';
 import { exposeCodexHistory, pinSessionLocation } from '../agents/worker-session.js';
@@ -15,7 +18,7 @@ import { preparePresetLaunch } from './launch.js';
 import { inheritCodexCapabilities, writeCodexPresetRouting } from './capabilities.js';
 import { sessionHome } from '../agents/session-home.js';
 import { nativeSessionEnvironment } from '../agents/native-session.js';
-import type { LaunchProfile, PresetBinding } from './types.js';
+import { dshProviderApis, type DshProvider, type LaunchProfile, type PresetBinding } from './types.js';
 
 export function profileFingerprint(profile: LaunchProfile): string { return createHash('sha256').update(JSON.stringify(profile)).digest('hex'); }
 export function parseLaunchProfiles(raw: unknown): LaunchProfile[] {
@@ -25,7 +28,7 @@ export function parseLaunchProfiles(raw: unknown): LaunchProfile[] {
     if (!isObject(value)) throw new Error('目标机启动配置无效。');
     const id = presetId(value.id), credentialId = presetId(value.credentialId);
     if (ids.has(id)) throw new Error('目标机配置 ID 重复。'); ids.add(id);
-    if (!Number.isSafeInteger(value.revision) || Number(value.revision) < 1 || !['codex', 'claude'].includes(String(value.agent))
+    if (!Number.isSafeInteger(value.revision) || Number(value.revision) < 1 || !isWorkerAgent(value.agent)
       || typeof value.model !== 'string' || !isModelId(value.model) || typeof value.baseUrl !== 'string') throw new Error('目标机配置模型或版本无效。');
     const url = new URL(value.baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('供应商入口不能包含凭据或查询参数。');
@@ -38,11 +41,17 @@ export function parseLaunchProfiles(raw: unknown): LaunchProfile[] {
         || (route.sshCommand !== undefined && (typeof route.sshCommand !== 'string' || !isAbsolute(route.sshCommand)))) throw new Error('预设 SSH 传输登记无效。');
       transport = { kind: 'ssh-connect', sshConfig: route.sshConfig, alias: route.alias, ...(typeof route.sshCommand === 'string' ? { sshCommand: route.sshCommand } : {}) };
     }
-    return { id, revision: Number(value.revision), credentialId, agent: value.agent as AgentName, model: value.model, baseUrl: url.href.replace(/\/$/, ''), transport };
+    let dsh: DshProvider | undefined;
+    if (value.agent === 'dsh') {
+      if (!isObject(value.dsh) || !dshProviderApis.some(api => api === (value.dsh as Record<string, unknown>).api)
+        || (value.dsh.reasoning !== undefined && value.dsh.reasoning !== false)) throw new Error('DSH 预设缺少有效的供应商协议。');
+      dsh = { api: value.dsh.api as DshProvider['api'], ...(value.dsh.reasoning === false ? { reasoning: false as const } : {}) };
+    }
+    return { id, revision: Number(value.revision), credentialId, agent: value.agent, model: value.model, baseUrl: url.href.replace(/\/$/, ''), transport, ...(dsh ? { dsh } : {}) };
   });
 }
 export function assertPresetBinding(raw: unknown): asserts raw is PresetBinding {
-  if (!isObject(raw) || !['codex', 'claude'].includes(String(raw.agent)) || typeof raw.model !== 'string' || !isModelId(raw.model)
+  if (!isObject(raw) || !isWorkerAgent(raw.agent) || typeof raw.model !== 'string' || !isModelId(raw.model)
     || !Number.isSafeInteger(raw.revision) || Number(raw.revision) < 1 || typeof raw.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(raw.fingerprint)) throw new Error('预设绑定无效。');
   for (const key of ['id', 'profileId', 'targetId']) presetId(raw[key]);
   if (Object.keys(raw).some(key => !['id', 'profileId', 'targetId', 'revision', 'agent', 'model', 'fingerprint'].includes(key))) throw new Error('预设绑定包含未支持的字段。');
@@ -65,7 +74,7 @@ export class PresetRuntime {
     const profile = parseLaunchProfiles(await readPrivateJson(join(this.privateRoot, 'profiles.json'))).find(value => value.id === profileId);
     if (!profile) throw new Error('目标机未登记此预设启动配置。'); return profile;
   }
-  async describe(profileId: string, revision: number, agent: AgentName, model: string): Promise<Pick<PresetBinding, 'profileId' | 'revision' | 'agent' | 'model' | 'fingerprint'>> {
+  async describe(profileId: string, revision: number, agent: WorkerAgentName, model: string): Promise<Pick<PresetBinding, 'profileId' | 'revision' | 'agent' | 'model' | 'fingerprint'>> {
     const profile = await this.current(presetId(profileId));
     if (profile.revision !== revision || profile.agent !== agent || profile.model !== model) throw new Error('预设目录与目标机配置不一致，未回退默认配置。');
     return { profileId, revision, agent, model, fingerprint: profileFingerprint(profile) };
@@ -73,6 +82,7 @@ export class PresetRuntime {
   private home(workerId: string, binding: PresetBinding): string { return sessionHome(this.dataRoot, this.userHome, 'preset', binding.agent, presetId(workerId)); }
   async pin(binding: PresetBinding, workerId: string, nativeId: string | null, visibility?: SessionVisibility, env: NodeJS.ProcessEnv = process.env): Promise<void> {
     await this.profile(binding, workerId, nativeId, true);
+    if (binding.agent === 'dsh') return;
     pinSessionLocation(this.home(workerId, binding), binding.agent, visibility ?? 'hidden', nativeId, {}, this.userHome);
   }
   async validate(binding: PresetBinding, workerId?: string, nativeId?: string | null): Promise<void> { await this.credential(await this.profile(binding, workerId, nativeId, false)); }
@@ -81,6 +91,7 @@ export class PresetRuntime {
     const home = this.home(workerId, binding), path = join(home, 'preset-binding.json');
     if (existsSync(path)) await this.profile(binding, workerId, nativeId, false);
     else { mkdirSync(home, { recursive: true }); writeFileSync(path, JSON.stringify({ binding, profile }), { flag: 'wx', mode: 0o600 }); }
+    if (binding.agent === 'dsh') throw new Error('DSH 预设暂不支持原生会话交接。');
     pinSessionLocation(home, binding.agent, visibility ?? 'hidden', null, {}, this.userHome);
   }
   private async profile(binding: PresetBinding, workerId?: string, nativeId?: string | null, pin = false, snapshotHome?: string): Promise<LaunchProfile> {
@@ -103,11 +114,26 @@ export class PresetRuntime {
     }
     return profile;
   }
-  async prepare(binding: PresetBinding, workerId: string, nativeId: string | null, original: AgentCommand, baseEnv: NodeJS.ProcessEnv, visibility?: SessionVisibility): Promise<PreparedPreset> {
+  async prepare(binding: PresetBinding, workerId: string, nativeId: string | null, original: AgentCommand, baseEnv: NodeJS.ProcessEnv, visibility?: SessionVisibility, effort?: string | null): Promise<PreparedPreset> {
     const profile = await this.profile(binding, workerId, nativeId, true);
-    const location = pinSessionLocation(this.home(workerId, binding), binding.agent, visibility ?? 'hidden', nativeId, {}, this.userHome)!;
+    if (effort && profile.dsh?.reasoning === false) throw new Error('此 DSH 预设的供应商配置不支持显式推理强度：' + binding.model);
     const prepared = await preparePresetLaunch(profile, binding, await this.credential(profile), original, baseEnv);
     try {
+      if (binding.agent === 'dsh' && profile.dsh) {
+        const home = this.home(workerId, binding);
+        const overlay = join(home, 'provider.json');
+        const {api, reasoning} = profile.dsh;
+        const provider = api === 'google' ? 'google' : 'bridge-preset';
+        const model = { id: binding.model, name: binding.model, ...(reasoning === false ? { reasoningEfforts: false } : {}) };
+        writeFileSync(overlay, JSON.stringify([
+          { id: 'llm-pi-ai', config: { providers: { [provider]: { apiKeyEnv: 'BRIDGE_DSH_API_KEY', baseURL: profile.baseUrl, ...(api === 'google' ? {} : { api }), models: [model] } } } },
+          { id: 'agent-default-model', config: { provider, model: binding.model } },
+        ]));
+        prepared.command.args.push('--patch', dshSessionOverlay(home), '--patch', overlay);
+        return prepared;
+      }
+      if (binding.agent === 'dsh') throw new Error('DSH 预设缺少供应商配置。');
+      const location = pinSessionLocation(this.home(workerId, binding), binding.agent, visibility ?? 'hidden', nativeId, {}, this.userHome)!;
       const home = join(this.userHome, binding.agent === 'codex' ? '.codex' : '.claude', 'bridge', 'profiles', profileFingerprint(profile));
       mkdirSync(home, { recursive: true });
       nativeSessionEnvironment(prepared.env, visibility ?? 'hidden');
@@ -125,7 +151,7 @@ export class PresetRuntime {
     } catch (error) { await prepared.close(); throw error; }
   }
   async prepareController(binding: PresetBinding, conversationId: string, nativeId: string | null, command: AgentCommand, env: NodeJS.ProcessEnv): Promise<PreparedPreset> {
-    if (binding.targetId !== 'local') throw new Error('主控只支持桥电脑预设。');
+    if (binding.targetId !== 'local' || binding.agent === 'dsh') throw new Error('主控只支持桥电脑预设。');
     const home = join(this.dataRoot, 'controller-homes', binding.agent, presetId(conversationId), 'launch');
     const profile = await this.profile(binding, undefined, nativeId, true, home);
     const prepared = await preparePresetLaunch(profile, binding, await this.credential(profile), command, env);
@@ -152,16 +178,16 @@ export class PresetRuntime {
   }
 }
 
-export class PresetAgentAdapter implements AgentAdapter {
-  private readonly active = new Map<string, { stopped: boolean; adapter?: AgentAdapter; prepared?: PreparedPreset }>();
-  private readonly metadata = new Set<AgentAdapter>();
+export class PresetAgentAdapter implements WorkerAdapter {
+  private readonly active = new Map<string, { stopped: boolean; adapter?: WorkerAdapter; prepared?: PreparedPreset }>();
+  private readonly metadata = new Set<WorkerAdapter>();
   private readonly unconfirmed = new Set<string>();
   private readonly stopped = new Set<string>();
   private readonly completed = new Set<string>();
   private closed = false;
   constructor(private readonly runtime: PresetRuntime, readonly binding: PresetBinding, private readonly command: AgentCommand,
-    private readonly env: NodeJS.ProcessEnv, private readonly factory: (command: AgentCommand, env: NodeJS.ProcessEnv) => AgentAdapter =
-      (command, env) => binding.agent === 'codex' ? new CodexAdapter(command, env) : new ClaudeAdapter(command, env),
+    private readonly env: NodeJS.ProcessEnv, private readonly factory: (command: AgentCommand, env: NodeJS.ProcessEnv) => WorkerAdapter =
+      (command, env) => binding.agent === 'codex' ? CodexAdapter.managed(env) : new ClaudeAdapter(command, env),
     private readonly visibility?: SessionVisibility) {}
   async preparePreset(workerId: string, nativeId: string | null): Promise<void> { await this.runtime.pin(this.binding, workerId, nativeId, this.visibility, this.env); }
   async getModelInfo(cwd: string, context?: Pick<Conversation, 'id' | 'nativeId'>) {
@@ -173,19 +199,19 @@ export class PresetAgentAdapter implements AgentAdapter {
     try { if (this.closed) throw abortError(); if (!adapter.getModelInfo) throw new Error('预设后端缺少模型目录接口。'); return await adapter.getModelInfo(cwd); }
     finally { try { await adapter.close(); } finally { this.metadata.delete(adapter); await prepared.close(); } }
   }
-  async run(turn: AgentTurn): Promise<AgentResult> {
+  async run(turn: WorkerTurn): Promise<AgentResult> {
     if (this.closed || turn.signal.aborted) throw abortError();
     if (turn.conversation.agent !== this.binding.agent || turn.conversation.model !== this.binding.model) throw new Error('预设助手的引擎或模型不匹配。');
     const id = turn.conversation.id;
     if (this.unconfirmed.has(id)) await this.confirmStopped(id);
     if (this.closed || turn.signal.aborted) throw abortError();
     if (this.active.has(id)) throw new Error('预设助手仍在执行。');
-    const state: { stopped: boolean; adapter?: AgentAdapter; prepared?: PreparedPreset } = { stopped: false }; this.active.set(id, state); this.stopped.delete(id); this.completed.delete(id);
+    const state: { stopped: boolean; adapter?: WorkerAdapter; prepared?: PreparedPreset } = { stopped: false }; this.active.set(id, state); this.stopped.delete(id); this.completed.delete(id);
     let prepared: PreparedPreset | undefined;
     let nativeResult: AgentResult | undefined, observedResult: AgentResult | undefined;
     let success = false, stopOnlyReport = false, resultUncertain = false, executionError: string | undefined;
     try {
-      prepared = await this.runtime.prepare(this.binding, id, turn.conversation.nativeId, this.command, this.env, this.visibility); state.prepared = prepared;
+      prepared = await this.runtime.prepare(this.binding, id, turn.conversation.nativeId, this.command, this.env, this.visibility, selectedEffort(turn)); state.prepared = prepared;
       if (this.closed || state.stopped || turn.signal.aborted) throw abortError();
       state.adapter = this.factory(prepared.command, prepared.env);
       let ready = false;

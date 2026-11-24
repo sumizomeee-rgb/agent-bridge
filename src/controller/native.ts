@@ -1,3 +1,4 @@
+import { codexSessionLaunch, ensureNativeAppServer } from '../agents/native-session.js';
 import { harnessText } from '../harness.js';
 import { ControllerCoordinator, createControllerCoordinationState, TurnSealedError, canonicalControllerJSON as canonicalJSON, type ControllerCoordinationState } from './coordinator.js';
 import { ControllerContextRenderer, controllerClock as bridgeClock, controllerImagePaths, currentImageManifest as imageManifest } from './context.js';
@@ -63,6 +64,7 @@ export interface NativeControllerOptions {
   createTransport?: (command: AgentCommand, args: string[], cwd: string, env: NodeJS.ProcessEnv) => RpcTransport;
   userHome?: string;
   isolatedLaunch?: boolean;
+  managedCodexRuntime?: boolean;
 }
 /** A native turn failed; final platform delivery is tracked independently. */
 class NativeTurnFailure extends Error {}
@@ -183,8 +185,8 @@ export class NativeControllerAdapter implements AgentAdapter {
     const path = this.processProofPath(proof.conversationId), temporary = path + '.' + randomUUID() + '.tmp';
     mkdirSync(dirname(path), { recursive: true }); writeFileSync(temporary, JSON.stringify(proof), { mode: 0o600 }); renameSync(temporary, path);
   }
-  private createTransport(args: string[], cwd: string, env: NodeJS.ProcessEnv): RpcTransport {
-    const transport = this.options.createTransport?.(this.command, args, cwd, env) ?? new JsonLineProcess(this.command, args, cwd, env);
+  private createTransport(args: string[], cwd: string, env: NodeJS.ProcessEnv, command = this.command): RpcTransport {
+    const transport = this.options.createTransport?.(command, args, cwd, env) ?? new JsonLineProcess(command, args, cwd, env);
     const home = this.options.agent === 'codex' ? env.CODEX_HOME : env.CLAUDE_CONFIG_DIR;
     if (transport instanceof JsonLineProcess && home && Number.isSafeInteger(transport.child.pid) && transport.child.pid! > 0) {
       const conversationId = basename(home);
@@ -245,8 +247,11 @@ export class NativeControllerAdapter implements AgentAdapter {
     return this.openClaude(turn, signature, home);
   }
   private async openCodex(turn: AgentTurn, signature: string, home: string): Promise<ControllerSession> {
-    const args = ['app-server', '--listen', 'stdio://', ...codexControllerOverrides().flatMap(value => ['-c', value]), ...(turn.conversation.fastMode != null ? ['-c', 'features.fast_mode=true'] : [])];
-    const transport = this.createTransport(args, turn.conversation.cwd, { ...this.env, CODEX_HOME: home });
+    const args = ['--listen', 'stdio://', ...codexControllerOverrides().flatMap(value => ['-c', value]), ...(turn.conversation.fastMode != null ? ['-c', 'features.fast_mode=true'] : [])];
+    const env = { ...this.env, CODEX_HOME: home };
+    if (this.options.managedCodexRuntime) await ensureNativeAppServer(env);
+    const launch = this.options.managedCodexRuntime ? codexSessionLaunch(args, env) : { command: this.command, args: ['app-server', ...args] };
+    const transport = this.createTransport(launch.args, turn.conversation.cwd, env, launch.command);
     const session: ControllerSession = { transport, rpc: new JsonRpcClient(transport), nativeId: turn.conversation.nativeId, signature, active: null, server: null, removeListeners: [], closed: false };
     this.sessions.set(turn.conversation.id, session);
     session.removeListeners.push(transport.onFailure(error => { session.transportFailure = error; session.active?.completed.reject(error); }), transport.onMessage(message => this.onCodexMessage(session, message)));

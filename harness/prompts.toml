@@ -76,7 +76,7 @@ injection = "工具目录与参数描述"
 activation = "工具定义在模块启动时构建；Codex 已有原生会话的动态工具目录需 /new c 刷新。"
 source = "src/controller/tools/catalog.ts"
 text = '''
-ordinary only: explicit model ID; not default'''
+ordinary Codex/Claude: explicit model ID; ordinary DSH: omit to use the execution computer’s profile'''
 
 [prompts."tools.shared.workerDispatchSelection.assistant.presetId.description"]
 purpose = "工具 shared.workerDispatchSelection 的 assistant.presetId 说明"
@@ -94,7 +94,7 @@ injection = "工具目录与参数描述"
 activation = "工具定义在模块启动时构建；Codex 已有原生会话的动态工具目录需 /new c 刷新。"
 source = "src/controller/tools/catalog.ts"
 text = '''
-Optional explicit supported strength; omitted ordinary/preset uses CLI default, never parent inheritance'''
+Optional strength supported by the selected model; omit to keep the native default'''
 
 [prompts."tools.shared.workerDispatchSelection.assistant.description"]
 purpose = "工具 shared.workerDispatchSelection 的 assistant.description 说明"
@@ -623,7 +623,7 @@ injection = "工具目录与参数描述"
 activation = "工具定义在模块启动时构建；Codex 已有原生会话的动态工具目录需 /new c 刷新。"
 source = "src/controller/tools/catalog.ts"
 text = '''
-Cancel a worker owned by this controller, including one started in its private chat or another group; report actual stop evidence, never infer stop from a cancelled registration.'''
+Cancel a worker in the current conversation. On an explicit request in private chat, also archive the same user's blocked workers from older conversations after their processes are confirmed stopped. Use bridge_list_workers with view=abnormal to find these workers. Keep the original result and report actual stop evidence.'''
 
 [prompts."tools.bridge_cancel_worker.inputSchema.workerId.description"]
 purpose = "工具 bridge_cancel_worker 的 inputSchema.workerId 说明"
@@ -1067,7 +1067,7 @@ injection = "工具目录与参数描述"
 activation = "工具定义在模块启动时构建；Codex 已有原生会话的动态工具目录需 /new c 刷新。"
 source = "src/controller/tools/catalog.ts"
 text = '''
-分页读取本主控助手摘要，默认每页10项；limit/offset 翻页，view=active 仅看活动助手。workerId 展开结果、来源与回执详情，长结果按 nextResultOffset 传 resultOffset 续读；定时计划用 bridge_list_schedules。查询或取消不改变原派工投递位置。
+分页读取本主控助手摘要，默认每页10项；limit/offset 翻页，view=active 仅看活动助手。私聊可用 view=abnormal 查本用户跨会话待归档的异常助手，仅返回摘要。workerId 展开结果、来源与回执详情，长结果按 nextResultOffset 传 resultOffset 续读；定时计划用 bridge_list_schedules。查询或取消不改变原派工投递位置。
 
 状态主张先核对当前结果；运行计数不包含主控、空闲会话和单纯唤醒。进度不是完成，取消登记不是停止进程，收尾不是任务未完成。'''
 

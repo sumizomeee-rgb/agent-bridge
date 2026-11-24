@@ -1,10 +1,10 @@
 import { isModelId } from '../config.js';
 import { isEffortLevel, validateAgentEffort } from '../effort.js';
-import type { AgentName } from '../types.js';
+import { isWorkerAgent, type WorkerAgentName } from '../types.js';
 
 /** Per Bot and per machine. A follow policy is dynamic, never a model snapshot. */
 export type WorkerChoice = { kind: 'follow' }
-  | { kind: 'ordinary'; agent: AgentName; model: string; effort: string | null }
+  | { kind: 'ordinary'; agent: WorkerAgentName; model: string | null; effort: string | null }
   | { kind: 'preset'; presetId: string; effort: string | null };
 
 export function workerTargetId(value: unknown): string {
@@ -23,7 +23,12 @@ export function workerChoice(value: unknown, allowFollow = false): WorkerChoice 
     effort = args.effort;
   }
   if (args.kind === 'ordinary') {
-    if (args.agent !== 'codex' && args.agent !== 'claude') throw new Error('普通助手须明确指定 codex 或 claude。');
+    if (!isWorkerAgent(args.agent)) throw new Error('普通助手须明确指定已登记的引擎。');
+    if (args.agent === 'dsh') {
+      if (args.model !== undefined && args.model !== null && args.model !== 'default') throw new Error('普通 DSH 使用目标机 profile 的默认模型。');
+      if (effort) validateAgentEffort(args.agent, effort);
+      return { kind: 'ordinary', agent: 'dsh', model: null, effort };
+    }
     if (typeof args.model !== 'string' || args.model === 'default' || !isModelId(args.model)) throw new Error('普通助手须明确指定模型，不能用 model=default 代替助手选择。');
     if (effort) validateAgentEffort(args.agent, effort);
     return { kind: 'ordinary', agent: args.agent, model: args.model, effort };
@@ -37,9 +42,9 @@ export function workerChoice(value: unknown, allowFollow = false): WorkerChoice 
 export function workerChoiceText(choice: WorkerChoice | null): string {
   if (!choice) return '未设置（default 派工会拒绝）';
   if (choice.kind === 'follow') return '跟随当前主控的后端、模型和强度';
-  return (choice.kind === 'preset' ? `预设 ${choice.presetId}` : `${choice.agent} · ${choice.model}`) + ` · ${choice.effort ?? 'CLI 默认强度'}`;
+  return (choice.kind === 'preset' ? `预设 ${choice.presetId}` : `${choice.agent} · ${choice.model ?? 'CLI 默认模型'}`) + ` · ${choice.effort ?? 'CLI 默认强度'}`;
 }
-export const workerDefaultUsage = '/default agentworker [电脑ID]：查看默认与编号候选；/default agentworker <电脑ID> <序号> [强度]：按最近清单设置；/default agentworker <电脑ID> follow|clear；/default agentworker <电脑ID> preset <预设ID> [强度]；/default agentworker <电脑ID> codex|claude <模型> [强度]。follow 仅用于 local。';
+export const workerDefaultUsage = '/default agentworker [电脑ID]：查看默认与编号候选；/default agentworker <电脑ID> <序号> [强度]：按最近清单设置；/default agentworker <电脑ID> follow|clear；/default agentworker <电脑ID> preset <预设ID> [强度]；/default agentworker <电脑ID> codex|claude <模型> [强度]；/default agentworker <电脑ID> dsh [强度]。follow 仅用于 local。';
 export function parseWorkerDefaultCommand(argument: string): { targetId?: string; choice?: WorkerChoice | null; index?: number; effort?: string | null } {
   const [scope, target, mode, ...rest] = argument.trim().split(/\s+/);
   if (scope !== 'agentworker') throw new Error(workerDefaultUsage);
@@ -57,6 +62,7 @@ export function parseWorkerDefaultCommand(argument: string): { targetId?: string
   }
   if (mode === 'preset' && rest.length >= 1 && rest.length <= 2)
     return { targetId, choice: workerChoice({ kind: 'preset', presetId: rest[0], effort: rest[1] }) };
+  if (mode === 'dsh' && rest.length <= 1) return { targetId, choice: workerChoice({ kind: 'ordinary', agent: mode, effort: rest[0] }) };
   if ((mode === 'codex' || mode === 'claude') && rest.length >= 1 && rest.length <= 2)
     return { targetId, choice: workerChoice({ kind: 'ordinary', agent: mode, model: rest[0], effort: rest[1] }) };
   throw new Error(workerDefaultUsage);

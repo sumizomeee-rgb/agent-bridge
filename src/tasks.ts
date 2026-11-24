@@ -70,6 +70,11 @@ const RESULT_LIMIT = 16 * 1024;
 const COMPLETION_LIMIT = 96 * 1024;
 const terminal = new Set<TaskStatus>(['completed', 'failed', 'cancelled']);
 const statuses = new Set<string>(['completed', 'failed', 'cancelled']);
+const TASK_EVENT_TABLE = `CREATE TABLE IF NOT EXISTS task_events (
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL, origin_json TEXT NOT NULL, text TEXT NOT NULL, display_text TEXT,
+  status TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', reason TEXT, notice_sent INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+)`;
 function timestamp(): string { return new Date().toISOString(); }
 function limited(text: string, bytes = RESULT_LIMIT): string {
   const buffer = Buffer.from(text, 'utf8');
@@ -126,11 +131,7 @@ export class TaskRegistry {
         status TEXT NOT NULL, origin_json TEXT NOT NULL, watch_json TEXT, ticket_path TEXT NOT NULL,
         wake_allowed INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS task_events (
-        id TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, origin_json TEXT NOT NULL, text TEXT NOT NULL, display_text TEXT,
-        status TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', reason TEXT, notice_sent INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-      );
+      ${TASK_EVENT_TABLE};
       CREATE TABLE IF NOT EXISTS task_observations (
         id TEXT PRIMARY KEY, task_id TEXT NOT NULL, origin_json TEXT NOT NULL, text TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'queued', reason TEXT, notice_sent INTEGER NOT NULL DEFAULT 0,
@@ -142,6 +143,20 @@ export class TaskRegistry {
       CREATE INDEX IF NOT EXISTS task_event_state ON task_events(state, created_at);`);
     const columns = new Set(this.db.prepare('PRAGMA table_info(task_events)').all().map(row => String(row.name)));
     if (!columns.has('display_text')) this.db.exec('ALTER TABLE task_events ADD COLUMN display_text TEXT');
+    const legacyEvents = () => this.db.prepare("SELECT 1 FROM pragma_index_list('task_events') WHERE origin='u'").get();
+    if (legacyEvents()) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        if (legacyEvents()) this.db.exec(`ALTER TABLE task_events RENAME TO task_events_previous;
+          ${TASK_EVENT_TABLE};
+          INSERT INTO task_events (id,task_id,origin_json,text,display_text,status,state,reason,notice_sent,created_at,updated_at)
+            SELECT id,task_id,origin_json,text,display_text,status,state,reason,notice_sent,created_at,updated_at FROM task_events_previous;
+          DROP TABLE task_events_previous;
+          CREATE INDEX task_event_state ON task_events(state, created_at);`);
+        this.db.exec('COMMIT');
+      } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS task_event_task ON task_events(task_id)');
   }
   close(): void { this.db.close(); }
   createContext(origin: TaskOrigin): { contextId: string; contextPath: string } {
@@ -281,6 +296,10 @@ export class TaskRegistry {
   acceptObservedResult(taskId: string, status: TaskTerminalStatus, text: string, displayText = text): boolean {
     return this.finish(taskId, status, text, displayText);
   }
+  /** A verified remote terminal receipt can replace an earlier, provisional transport failure. */
+  acceptReconciledResult(taskId: string, status: TaskTerminalStatus, text: string, displayText: string): boolean {
+    return this.finish(taskId, status, text, displayText, true);
+  }
   /** Internal evidence wake: no execution worker, watcher or pending assistant is created. */
   enqueueDispatchFailureReview(origin: TaskOrigin, taskId: string, text: string): TaskCompletionEvent {
     if (origin.purpose !== 'dispatch-failure' || origin.dispatchFailureReviewId !== taskId) throw new Error('失败复核来源无效。');
@@ -334,15 +353,21 @@ export class TaskRegistry {
     const row=this.db.prepare('SELECT text,created_at FROM task_events WHERE id=?').get(id);
     return row ? {text:String(row.text),createdAt:String(row.created_at)} : null;
   }
-  private finish(taskId: string, status: TaskTerminalStatus, text: string, displayText = text): boolean {
+  private finish(taskId: string, status: TaskTerminalStatus, text: string, displayText = text, reconciled = false): boolean {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const task = this.db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
       if (!task) throw new Error('未登记任务');
-      if (terminal.has(String(task.status) as TaskStatus)) { this.db.exec('COMMIT'); return false; }
+      const eventId = reconciled ? taskId : randomUUID();
+      if (terminal.has(String(task.status) as TaskStatus) && !(reconciled && task.status === 'failed') ||
+        reconciled && this.db.prepare('SELECT 1 FROM task_events WHERE id=?').get(eventId)) {
+        this.db.exec('COMMIT'); return false;
+      }
+      if (reconciled) this.db.prepare("UPDATE task_events SET state='discarded',updated_at=? WHERE task_id=? AND state='queued'")
+        .run(timestamp(), taskId);
       this.db.prepare('UPDATE tasks SET status=?,updated_at=? WHERE id=?').run(status, timestamp(), taskId);
       this.db.prepare(`INSERT INTO task_events (id,task_id,origin_json,text,display_text,status,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?)`).run(randomUUID(), taskId, String(task.origin_json), limited(text, JSON.parse(String(task.origin_json)).purpose === 'executor-message' ? 64 * 1024 : RESULT_LIMIT), limited(displayText), status, timestamp(), timestamp());
+        VALUES (?,?,?,?,?,?,?,?)`).run(eventId, taskId, String(task.origin_json), limited(text, JSON.parse(String(task.origin_json)).purpose === 'executor-message' ? 64 * 1024 : RESULT_LIMIT), limited(displayText), status, timestamp(), timestamp());
       this.db.exec('COMMIT'); return true;
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }

@@ -311,7 +311,7 @@ export class ClaudeAdapter implements AgentAdapter {
           this.retirementCleanups.get(conversationId)?.(); this.retirementCleanups.delete(conversationId);
         };
         if (success && pendingInputs.size) await new Promise<void>(resolve => setImmediate(resolve));
-        if (success && nativeResult && !cancelled) retireCompletedTurn(transport, nativeResult, released);
+        if (success && nativeResult && !cancelled) retireCompletedTurn(transport, nativeResult, released, turn.onRetirementFailure);
         else { if (cancelling) await cancelling; else await transport.stop(resultSeen); released(); }
       } catch (error) { throw processStopFailure(error, nativeResult); }
       finally {

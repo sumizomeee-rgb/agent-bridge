@@ -73,7 +73,7 @@ const wait = async (condition, label, timeout = 240000) => {
   while (!condition()) { assert(Date.now() < end, label); await delay(100); }
 };
 const env = agentEnvironment(source);
-const execution = { codex: new CodexAdapter(source.commands.codex, env), claude: new ClaudeAdapter(source.commands.claude, env) };
+const execution = { codex: CodexAdapter.managed(env), claude: new ClaudeAdapter(source.commands.claude, env) };
 const host = new HostRuntime({ ...sourceHost, rootDataDir: path.join(runDir, 'host'), configs: [config], controllerConfigs: [config], spaces: [],
   principals: [{ id: principalId, accounts: { [config.botId]: rawOwner } }] },
   async () => { throw new Error('Lab cannot restart bridge'); }, message => { report.logs.push(String(message).slice(0, 600)); save(); });
@@ -92,7 +92,7 @@ try {
         onBridgeLifecycle: async () => {}, syncSlashCommands: async () => {}, syncGroupSlashCommands: async () => {}, failureText: error => String(error.message) };
     },
     createControllerAdapters: (_selected, _env, _execution, invoke) => Object.fromEntries(['codex', 'claude'].map(agent => [agent,
-      new NativeControllerAdapter(source.commands[agent], env, { agent, dataDir: config.dataDir, contextWorkspace: config.contextWorkspace,
+      new NativeControllerAdapter(source.commands[agent], env, { agent, managedCodexRuntime: agent === 'codex', dataDir: config.dataDir, contextWorkspace: config.contextWorkspace,
         metadataAdapter: execution[agent], defaultModels: config.defaultModels,
         invokeTool: async (turn, name, args, id) => {
           assert(['bridge_start_worker', 'bridge_list_dispatch_failures', 'bridge_ack_dispatch_failure'].includes(name), 'Unrelated tool forbidden: ' + name);

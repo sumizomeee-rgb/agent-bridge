@@ -1,3 +1,4 @@
+import { workerAgents } from '../../types.js';
 import { harnessText } from '../../harness.js';
 import { internalBotCommunicationTools } from '../../bot-communication.js';
 import type { JsonObject } from '../../agents/process.js';
@@ -12,13 +13,13 @@ const outgoingAttachmentPaths = { type: 'array', items: { type: 'string' }, maxI
 const workerDispatchSelection = {
   targetId: string(harnessText('tools.shared.workerDispatchSelection.targetId.description')),
   assistant: { ...object({ kind: { type: 'string', enum: ['default', 'ordinary', 'preset'] },
-    agent: { type: 'string', enum: ['codex', 'claude'], description: harnessText('tools.shared.workerDispatchSelection.assistant.agent.description') },
+    agent: { type: 'string', enum: workerAgents, description: harnessText('tools.shared.workerDispatchSelection.assistant.agent.description') },
     model: string(harnessText('tools.shared.workerDispatchSelection.assistant.model.description')), presetId: string(harnessText('tools.shared.workerDispatchSelection.assistant.presetId.description')),
     effort: string(harnessText('tools.shared.workerDispatchSelection.assistant.effort.description')),
   }), required: ['kind'], description: harnessText('tools.shared.workerDispatchSelection.assistant.description') },
   cwd: string(harnessText('tools.shared.workerDispatchSelection.cwd.description')),
   effort: string(harnessText('tools.shared.workerDispatchSelection.effort.description')),
-  agent: { type: 'string', enum: ['codex', 'claude'], description: harnessText('tools.shared.workerDispatchSelection.agent.description') },
+  agent: { type: 'string', enum: workerAgents, description: harnessText('tools.shared.workerDispatchSelection.agent.description') },
   model: string(harnessText('tools.shared.workerDispatchSelection.model.description')),
   presetId: string(harnessText('tools.shared.workerDispatchSelection.presetId.description')),
 };
@@ -62,7 +63,7 @@ export const controllerTools: { name: string; description: string; inputSchema: 
   { name: 'bridge_list_workers', description: harnessText('tools.bridge_list_workers.description'), inputSchema: object({ workerId: string(harnessText('tools.bridge_list_workers.inputSchema.workerId.description')),
     resultOffset: { type: 'integer', minimum: 0, default: 0 },
     limit: { type: 'integer', minimum: 1, maximum: 20, default: 10 }, offset: { type: 'integer', minimum: 0, default: 0 },
-    view: { type: 'string', enum: ['all', 'active'], default: 'all' } }) },
+    view: { type: 'string', enum: ['all', 'active', 'abnormal'], default: 'all' } }) },
   { name: 'bridge_send_user', description: harnessText('tools.bridge_send_user.description'), inputSchema: { ...object({ text: string(harnessText('tools.bridge_send_user.inputSchema.text.description')), targetId: string(harnessText('tools.bridge_send_user.inputSchema.targetId.description')), attachmentPaths: outgoingAttachmentPaths }), required: ['text'] } },
   { name: 'bridge_reply_executor_message', description: harnessText('tools.bridge_reply_executor_message.description'),
     inputSchema: { ...object({ messageId: string('Executor message ID'), text: string('Free-form reply to the originating assistant') }), required: ['messageId', 'text'] } },

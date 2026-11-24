@@ -1,4 +1,4 @@
-import type { AgentAdapter, AgentName, AgentResult, AgentTurn, AgentExecutionProgress, AgentToolActivity, EffortConfiguration, EffortMetadata } from '../types.js';
+import type { AgentName, WorkerAdapter, WorkerAgentName, AgentResult, AgentTurn, AgentExecutionProgress, AgentToolActivity, EffortConfiguration, EffortMetadata } from '../types.js';
 import type { TaskCompletionEvent, TaskOrigin } from '../tasks.js';
 import type { ExecutionTargetBinding, RemoteHandoff, TargetSummary } from '../remote/types.js';
 import type { NativeSessionAdoptArgs, NativeSessionAdoption, NativeSessionPage, NativeSessionRead, NativeSessionReadOptions, NativeSessionRef } from '../native-sessions.js';
@@ -8,7 +8,7 @@ import type { AgentStopEvidence } from '../agents/process.js';
 
 export type ControllerJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'uncertain';
 export interface ControllerWorker {
-  id: string; origin: TaskOrigin; agent: AgentName; model: string | null; actualModel: string | null;
+  id: string; origin: TaskOrigin; agent: WorkerAgentName; model: string | null; actualModel: string | null;
   actualEffort?: string | null;
   effortConfiguration?: EffortConfiguration | null;
   effortMetadata?: EffortMetadata | null;
@@ -28,6 +28,8 @@ export interface ControllerJob {
   /** A completed turn report and process exit proof are independent of reconciliation status. */
   nativeResult?: AgentResult;
   processStopped?: boolean;
+  /** The original SSH dispatch's terminal receipt has been checked. */
+  remoteDispatchReconciled?: true;
   /** Previous execution ended without a reliable business result; new input may resume after proven exit. */
   interrupted?: boolean;
   stopEvidence?: AgentStopEvidence;
@@ -63,8 +65,8 @@ export interface ControllerTargetCatalog {
   listPresets?(workspace: string, filter?: import('../presets/types.js').PresetFilter): Promise<import('../presets/types.js').DispatchPreset[]>;
   resolvePreset?(workspace: string, presetId: string, cwd?: string): Promise<ExecutionTargetBinding>;
   listTargets(workspace: string, refresh?: boolean): Promise<TargetSummary[]>;
-  resolveTarget(workspace: string, targetId: string, agent: AgentName, cwd?: string): Promise<ExecutionTargetBinding>;
-  adapterFor(binding: ExecutionTargetBinding): AgentAdapter;
+  resolveTarget(workspace: string, targetId: string, agent: WorkerAgentName, cwd?: string): Promise<ExecutionTargetBinding>;
+  adapterFor(binding: ExecutionTargetBinding): WorkerAdapter;
   handoff(binding: ExecutionTargetBinding, nativeId: string, cwd: string, agent: AgentName): Promise<RemoteHandoff>;
   authorizeNativeAccess?(workspace: string, userId: string, targetId: string): Promise<void>;
   listNativeSessions?(binding: ExecutionTargetBinding, userId: string, query: { cwd?: string; cursor?: string; limit?: number; query?: string }): Promise<NativeSessionPage>;
@@ -102,6 +104,8 @@ export interface ControllerRuntimeCallbacks {
   onExecutionSettled?: () => void;
   /** Test clock; production uses real UTC timestamps. */
   now?: () => number;
+  /** Test hook for the local Windows boot observation. */
+  windowsBootTime?: () => Promise<number | null>;
   pollIntervalMs?: number;
   /** Observation only; the coordinating agent chooses what to do, never an automatic timeout. */
   onStall?: (event: ControllerStallEvent) => void | Promise<void>;

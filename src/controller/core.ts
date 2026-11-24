@@ -78,7 +78,7 @@ export class ControllerCore {
     prepareConfigPaths(config);
     const env=agentEnvironment(config);
     this.tasks=new TaskRegistry(config.dataDir);
-    this.execution=dependencies.createExecutionAdapters?.(config,env) ?? {codex:new CodexAdapter(config.commands.codex,env),claude:new ClaudeAdapter(config.commands.claude,env)};
+    this.execution=dependencies.createExecutionAdapters?.(config,env) ?? {codex:CodexAdapter.managed(env),claude:new ClaudeAdapter(config.commands.claude,env)};
     this.targetCatalog=dependencies.createTargetCatalog?.(config,this.execution) ?? new TargetCatalogService(config,this.execution);
     this.health=dependencies.createHealth?.(config) ?? new CapabilityHealthService(config);
     this.controller = config.controllerMode ? new ControllerRuntime(config, this.execution, this.tasks, {

@@ -69,7 +69,7 @@ function fixture() {
   const catalog: ControllerTargetCatalog = {
     async listTargets() { return [{ id: 'office', label: '工位', transport: 'ssh', engines: ['codex', 'claude'], expectedHostname: 'REAL-OFFICE', availability: 'registered' }]; },
     async resolveTarget(workspace, id, agent, cwd) {
-      resolved.push({ workspace, id, agent, cwd }); await resolving;
+      if (agent === 'dsh') throw new Error('DSH is not registered'); resolved.push({ workspace, id, agent, cwd }); await resolving;
       if (id === 'local') return { id, label: '本机', transport: 'local', agent, agentCommand: config.commands[agent], cwd: cwd ?? dir };
       if (id !== 'office') throw new Error('未知目标');
       return { ...binding, agent, cwd: cwd ?? binding.cwd };
@@ -424,6 +424,38 @@ test('presets are discovered only on request, fix the selected route/model, and 
     assert.equal(f.adapters.at(-1)!.preset!.fingerprint, 'a'.repeat(64)); f.remote.finish(a.workerId); await flush();
   } finally { await f.runtime.close(); f.registry.close(); }
 });
+test('text-only worker dispatch and continuation ignore inherited images and reject explicit images', async () => {
+  const f = fixture();
+  const preset = { id: 'office-dsh-neon', targetId: 'office', agent: 'dsh' as const, model: 'gemini-4-neon',
+    profileId: 'gateway-neon', revision: 1, fingerprint: 'a'.repeat(64) };
+  f.catalog.resolvePreset = async () => ({ ...f.binding, agent: preset.agent, preset });
+  f.remote.preparePreset = async () => {};
+  f.remote.getModelInfo = async () => ({ defaultModel: preset.model,
+    models: [{ id: preset.model, displayName: 'Neon', supportedEfforts: ['low', 'medium', 'high'] }] });
+  const image = join(f.dir, 'original.png');
+  f.turn.imagePaths = [image];
+
+  try {
+    const worker = await launch(f, { presetId: preset.id, effort: 'medium' });
+    await flush();
+    assert.deepEqual(f.remote.turns[0]!.imagePaths, []);
+    assert.equal(f.remote.turns[0]!.effort, 'medium');
+
+    const continuation = { workerId: worker.workerId, prompt: '续做文字任务', delivery: 'next' };
+    await f.runtime.invoke(f.turn, 'bridge_continue_worker', continuation);
+    assert.deepEqual(f.runtime.store.jobs(worker.workerId).at(-1)!.imagePaths, []);
+    await assert.rejects(f.runtime.invoke(f.turn, 'bridge_continue_worker', { ...continuation, imagePaths: [image] }), /只接收文字/);
+    await assert.rejects(launch(f, { presetId: preset.id, imagePaths: [image] }), /只接收文字/);
+
+    const schedule = { title: '定时派工', prompt: '文字任务', presetId: preset.id, afterSeconds: 30 };
+    await f.runtime.invoke(f.turn, 'bridge_schedule_worker', schedule);
+    assert.deepEqual(f.runtime.store.schedules()[0]!.job!.imagePaths, []);
+  } finally {
+    await f.runtime.close();
+    f.registry.close();
+  }
+});
+
 test('scheduled preset snapshot survives restart and registration edits without resolving again', async () => {
   const f = fixture(), p = installPreset(f); let now = Date.now(), next: ControllerRuntime | undefined;
   f.callbacks.now = () => now;

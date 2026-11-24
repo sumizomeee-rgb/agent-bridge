@@ -96,8 +96,8 @@ function setup(t: TestContext, options: { root?: string; appId?: string; control
     createExternalAdapter: () => new LocalAdapter(true),
     createExecutionAdapters: () => execution, createControllerAdapters: (_config, _env, _execution, invoke) => { controllerInvoke = invoke; return controllers; },
     createTargetCatalog: () => ({
-      async listTargets() { return []; }, async resolveTarget(_workspace, id, agent, cwd) { return { id, agent, label: id, transport: 'local', cwd: cwd ?? config.workspace, agentCommand: config.commands[agent] }; },
-      adapterFor: binding => execution[binding.agent], async handoff() { throw new Error('unused'); }, async computerOverview() { return []; }, async close() {},
+      async listTargets() { return []; }, async resolveTarget(_workspace, id, agent, cwd) { if (agent === 'dsh') throw new Error('DSH is not registered'); return { id, agent, label: id, transport: 'local', cwd: cwd ?? config.workspace, agentCommand: config.commands[agent] }; },
+      adapterFor: binding => { if (binding.agent === 'dsh') throw new Error('DSH is not registered'); return execution[binding.agent]; }, async handoff() { throw new Error('unused'); }, async computerOverview() { return []; }, async close() {},
     }),
     createHealth: () => ({ async refresh(workspace) { return healthReport(workspace); }, async query() { return healthReport(); }, startupSummary: () => 'HEALTH local only' }),
   };

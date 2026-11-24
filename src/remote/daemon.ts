@@ -12,11 +12,15 @@ import { migrateSessionHomes } from '../agents/session-home-migration.js';
 import { migrateNativeSessionHomes } from '../agents/native-session-migration.js';
 import { PresetRuntime, PresetAgentAdapter, assertPresetBinding } from '../presets/runtime.js';
 import { CodexAdapter } from '../agents/codex.js';
+import { DshAdapter } from '../agents/dsh.js';
+import { sessionHome } from '../agents/session-home.js';
+import { isWorkerAgent, workerImageInput } from '../types.js';
 import { ClaudeAdapter } from '../agents/claude.js';
 import { JsonLineProcess, safeError, isObject, completedResultFromError, stopEvidenceFromError } from '../agents/process.js';
 import { collectOutgoingAttachments } from '../artifacts.js';
 import { isModelId } from '../config.js';
-import type { AgentAdapter, AgentName, AgentTurn, AgentInput, AgentSupplement, SteerResult, AgentResult } from '../types.js';
+import { validateAgentEffort } from '../effort.js';
+import type { WorkerAdapter, AgentName, WorkerTurn, WorkerAgentName, AgentInput, AgentSupplement, SteerResult, AgentResult } from '../types.js';
 import type { RemoteArtifact, RemoteDaemonConfig, RemoteDispatch, RemoteJob, RemoteRequest, RemoteResponse } from './types.js';
 import { RemoteStore, fingerprint, type ProcessRecord } from './store.js';
 import { observeActivity } from '../agents/activity.js';
@@ -52,7 +56,7 @@ export function remoteEndpoint(root: string): string {
 export function loadRemoteConfig(root: string): RemoteDaemonConfig {
   const value: unknown = JSON.parse(readFileSync(join(remoteDataDirectory(root), 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
   if (!isObject(value) || value.version !== 1 || typeof value.expectedHostname !== 'string' || !value.expectedHostname.trim()
-    || !isObject(value.engines) || Object.keys(value.engines).some(key => key !== 'codex' && key !== 'claude')) throw new Error('远端执行器登记配置无效。');
+    || !isObject(value.engines) || Object.keys(value.engines).some(key => !isWorkerAgent(key))) throw new Error('远端执行器登记配置无效。');
   if (value.proxyPort != null && (!Number.isSafeInteger(value.proxyPort) || Number(value.proxyPort) < 1 || Number(value.proxyPort) > 65535)) throw new Error('远端代理端口无效。');
   for (const entry of Object.values(value.engines)) {
     if (!isObject(entry) || !isObject(entry.agentCommand) || typeof entry.agentCommand.command !== 'string'
@@ -101,20 +105,20 @@ export interface RemoteDaemonOptions {
   onMaintenanceStop?: () => void;
   nativeSessionOptions?: Pick<NativeSessionServiceOptions, 'busyProbe' | 'userHome'>;
   /** Test seam only; production always uses target-native adapters and current target environment. */
-  adapterFactory?: (agent: AgentName, dispatch: RemoteDispatch, track: (process: JsonLineProcess) => void) => AgentAdapter;
+  adapterFactory?: (agent: WorkerAgentName, dispatch: RemoteDispatch, track: (process: JsonLineProcess) => void) => WorkerAdapter;
 }
 export class RemoteDaemon {
   private messageStore?: ExecutorMessages;
   readonly store: RemoteStore;
   readonly dataDirectory: string;
   readonly nativeSessions: NativeSessionService;
-  private readonly active = new Map<string, { adapter: AgentAdapter; abort: AbortController; done: Promise<void> }>();
+  private readonly active = new Map<string, { adapter: WorkerAdapter; abort: AbortController; done: Promise<void> }>();
   private readonly operations = new Map<string, Promise<SteerResult>>();
-  private readonly pendingExits = new Map<string, { adapter: AgentAdapter; abort: AbortController }>();
+  private readonly pendingExits = new Map<string, { adapter: WorkerAdapter; abort: AbortController }>();
   private readonly pendingCleanup = new Map<string, Promise<void>>();
   private readonly trackedProcesses = new Map<string, Array<{ transport: JsonLineProcess; record: ProcessRecord }>>();
   private readonly dispatches = new Map<string, { fingerprint: string; promise: Promise<RemoteJob> }>();
-  private readonly metadataAdapters = new Set<AgentAdapter>();
+  private readonly metadataAdapters = new Set<WorkerAdapter>();
   private readonly sockets = new Set<Socket>();
   private server: Server | null = null;
   private httpServer: HttpServer | null = null;
@@ -252,7 +256,7 @@ export class RemoteDaemon {
     }
     if (method === 'preset/describe') return this.presetRuntime.describe(String(raw.profileId), Number(raw.revision), this.agent(raw.agent), String(raw.model));
     if (method.startsWith('sessions/') && this.nativeClosing) throw new Error('远端会话服务正在关闭。');
-    if (method === 'sessions/list') return this.nativeOperation(this.nativeSessions.list({ ...(isObject(raw.query) ? raw.query : {}), agent: this.agent(raw.agent), userId: principal(raw.userId) }));
+    if (method === 'sessions/list') return this.nativeOperation(this.nativeSessions.list({ ...(isObject(raw.query) ? raw.query : {}), agent: this.nativeAgent(raw.agent), userId: principal(raw.userId) }));
     if (method === 'sessions/read') return this.nativeOperation(this.nativeSessions.read(principal(raw.userId), raw.ref as NativeSessionRef, isObject(raw.options) ? raw.options : {}));
     if (method === 'sessions/adopt') return this.nativeOperation(this.nativeSessions.adopt(principal(raw.userId), raw.adoption as unknown as NativeSessionAdoptArgs));
     if (method === 'query') {
@@ -260,9 +264,14 @@ export class RemoteDaemon {
       const pending = this.dispatches.get(id); if (pending) await pending.promise;
       const job = this.store.job(id); if (!job) throw Object.assign(new Error('此派发编号未在目标电脑登记，未自动重新执行。'), { code: 'DISPATCH_NOT_FOUND' });
       await this.finishPendingExit(id);
-      // 重启后只读核对已登记进程的退出或 PID 复用，绝不发送停止信号。
-      if (['completed', 'failed'].includes(job.status) && job.result && job.stopEvidence?.graceful === true && job.stopped !== true && !this.active.has(id) && !this.trackedProcesses.has(id)) {
+      // 保存的 CLI 退出与整个任务的结果是两份独立证据。补核只观察原进程身份。
+      const graceful = ['completed', 'failed'].includes(job.status) && job.result && job.stopEvidence?.graceful === true && !this.trackedProcesses.has(id);
+      const evidence = job.stopEvidence;
+      const exitedDuringCancellation = job.status === 'uncertain' && evidence?.graceful === false
+        && evidence.exitObserved && evidence.closeObserved && !this.pendingExits.has(id);
+      if (job.stopped !== true && !this.active.has(id) && (graceful || exitedDuringCancellation)) {
         for (const record of this.store.processRecords(id).filter(value => !value.closed)) {
+          if (!graceful && (record.pid !== evidence?.pid || !record.identity)) continue;
           let exited = false;
           try { process.kill(record.pid, 0); }
           catch (error) { exited = (error as NodeJS.ErrnoException).code === 'ESRCH'; }
@@ -272,7 +281,7 @@ export class RemoteDaemon {
       }
       // A query may reconcile positive exit evidence, but never sends a signal or resolves task effects.
       if (job.status !== 'running' && job.stopped !== true && !this.active.has(id) && this.trackedExitConfirmed(id))
-        return this.store.update(id, { stopped: true, ready: false });
+        this.store.update(id, { stopped: true, ready: false });
       this.releaseTracked(id);
       return this.store.job(id)!;
     }
@@ -301,7 +310,8 @@ export class RemoteDaemon {
   private nativeOperation<T>(promise: Promise<T>): Promise<T> {
     this.nativeOperations.add(promise); void promise.finally(() => this.nativeOperations.delete(promise)).catch(() => {}); return promise;
   }
-  private agent(value: unknown): AgentName { if (value !== 'codex' && value !== 'claude' || !this.config.engines[value]) throw new Error('目标电脑未登记此引擎。'); return value; }
+  private agent(value: unknown): WorkerAgentName { if (!isWorkerAgent(value) || !this.config.engines[value]) throw new Error('目标电脑未登记此引擎。'); return value; }
+  private nativeAgent(value: unknown): AgentName { const agent = this.agent(value); if (agent === 'dsh') throw new Error('DSH 暂不支持桥外会话操作。'); return agent; }
   private async directory(value: unknown): Promise<string> { const cwd = text(value, '工作目录', 4000); if (!isAbsolute(cwd) || !statSync(cwd).isDirectory()) throw new Error('远端工作目录不存在或不是绝对目录。'); return cwd; }
   private async input(value: unknown): Promise<AgentInput[]> {
     if (!Array.isArray(value) || value.length > 128) throw new Error('原生输入格式无效。');
@@ -345,14 +355,19 @@ export class RemoteDaemon {
       if (previous && fingerprint(previous.preset ?? null) !== fingerprint(raw.preset)) throw new Error('已有助手不能更换预设线路。');
     }
     if (nativeId) {
-      if (raw.preset) { const owner = this.store.session(nativeId); if (!owner || owner.worker !== workerId || owner.userId !== userId || owner.agent !== agent || owner.cwd !== cwd || owner.ownership !== 'bridge') throw new Error('预设原生会话归属不符。'); }
-      await this.nativeSessions.assertRunOwnership({ agent, profile: 'default', nativeId }, userId, workerId);
+      if (raw.preset || agent === 'dsh') { const owner = this.store.session(nativeId); if (!owner || owner.worker !== workerId || owner.userId !== userId || owner.agent !== agent || owner.cwd !== cwd || owner.ownership !== 'bridge') throw new Error('预设原生会话归属不符。'); }
+      if (agent !== 'dsh') await this.nativeSessions.assertRunOwnership({ agent, profile: 'default', nativeId }, userId, workerId);
       this.store.bindSession(nativeId, workerId, agent, cwd, userId);
     }
     if (raw.model != null && (typeof raw.model !== 'string' || !isModelId(raw.model))) throw new Error('模型选择无效。');
     if (raw.effort != null && (typeof raw.effort !== 'string' || raw.effort.length > 50)) throw new Error('推理强度无效。');
     if (raw.modelPolicy !== undefined && raw.modelPolicy !== 'cli-default') throw new Error('模型选择策略无效。');
     if (!Array.isArray(raw.imagePaths) || raw.imagePaths.length > 32 || typeof raw.acceptSupplements !== 'boolean') throw new Error('图片或补充选项无效。');
+    if (raw.imagePaths.length && !workerImageInput[agent]) throw new Error('此助手执行入口只接收文字，未发送图片。');
+    if (agent === 'dsh') {
+      if (typeof raw.effort === 'string') validateAgentEffort(agent, raw.effort);
+      if (raw.preset ? visibility === 'visible' : raw.model != null) throw new Error('DSH 预设使用独立会话目录，普通派工使用 profile 默认模型。');
+    }
     const imagePaths = await Promise.all(raw.imagePaths.map(path => this.uploadedPath(path)));
     const request: RemoteDispatch = { ...(visibility ? { sessionVisibility: visibility } : {}), ...(raw.preset ? { preset: raw.preset as import('../presets/types.js').PresetBinding } : {}), dispatchId: id, workerId, userId, agent, agentCommand: engine.agentCommand, cwd,
       nativeId, text: text(raw.text, '任务文字'), imagePaths, model: raw.model as string | null,
@@ -371,7 +386,7 @@ export class RemoteDaemon {
     if (this.config.proxyPort != null) for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) env[key] = `http://127.0.0.1:${this.config.proxyPort}`;
     return env;
   }
-  private makeAdapter(agent: AgentName, request: RemoteDispatch, id: string): AgentAdapter {
+  private makeAdapter(agent: WorkerAgentName, request: RemoteDispatch, id: string): WorkerAdapter {
     const track = (transport: JsonLineProcess): void => {
       const pid = transport.child.pid; if (!pid || id === 'metadata') return;
       const record: ProcessRecord = { dispatchId: id, pid, identity: null, closed: false }; this.store.process(record);
@@ -386,11 +401,17 @@ export class RemoteDaemon {
     };
     if (this.options.adapterFactory) return this.options.adapterFactory(agent, request, track);
     const factory = (command: RemoteDispatch['agentCommand'], args: string[], cwd: string, env: NodeJS.ProcessEnv) => { const child = new JsonLineProcess(command, args, cwd, env); track(child); return child; };
+    if (agent === 'dsh') {
+      if (request.preset) return new PresetAgentAdapter(this.presetRuntime, request.preset, request.agentCommand, this.environment(),
+        (command, env) => new DshAdapter(command, env, factory), request.sessionVisibility);
+      return new DshAdapter(request.agentCommand, this.environment(), factory,
+        workerId => sessionHome(this.dataDirectory, homedir(), 'worker', agent, workerId), request.sessionVisibility);
+    }
     if (request.preset) return new PresetAgentAdapter(this.presetRuntime, request.preset, request.agentCommand, this.environment(),
-      (command, env) => agent === 'codex' ? new CodexAdapter(command, env, factory) : new ClaudeAdapter(command, env, factory), request.sessionVisibility);
+      (command, env) => agent === 'codex' ? CodexAdapter.managed(env, factory) : new ClaudeAdapter(command, env, factory), request.sessionVisibility);
     if (request.sessionVisibility) return new WorkerSessionAdapter(this.workerSessions, agent, request.sessionVisibility, request.agentCommand, this.environment(),
-      (command, env) => agent === 'codex' ? new CodexAdapter(command, env, factory) : new ClaudeAdapter(command, env, factory));
-    return agent === 'codex' ? new CodexAdapter(request.agentCommand, this.environment(), factory) : new ClaudeAdapter(request.agentCommand, this.environment(), factory);
+      (command, env) => agent === 'codex' ? CodexAdapter.managed(env, factory) : new ClaudeAdapter(command, env, factory));
+    return agent === 'codex' ? CodexAdapter.managed(this.environment(), factory) : new ClaudeAdapter(request.agentCommand, this.environment(), factory);
   }
   private finishPendingExit(id: string): Promise<void> {
     const running = this.pendingCleanup.get(id); if (running) return running;
@@ -433,10 +454,13 @@ export class RemoteDaemon {
   }
   private start(request: RemoteDispatch): void {
     const adapter = this.makeAdapter(request.agent, request, request.dispatchId); const abort = new AbortController();
-    const turn: AgentTurn = { conversation: { id: request.workerId, userId: request.userId, agent: request.agent, nativeId: request.nativeId, model: request.model,
+    const turn: WorkerTurn = { conversation: { id: request.workerId, userId: request.userId, agent: request.agent, nativeId: request.nativeId, model: request.model,
       cwd: request.cwd, title: '远端直属任务', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
       text: request.text, imagePaths: request.imagePaths, ...(request.input ? { input: request.input } : {}), ...(request.effort ? { effort: request.effort } : {}),
       acceptSupplements: request.acceptSupplements, signal: abort.signal, onProgress: () => {},
+      onRetirementFailure: failure => {
+        if (!this.closing && this.store.job(request.dispatchId)?.stopped !== true) this.store.update(request.dispatchId, failure);
+      },
       onActivity: activity => {
         const current = this.store.job(request.dispatchId);
         if (!current || current.status !== 'running') return;
@@ -510,6 +534,11 @@ export class RemoteDaemon {
         }
       }
       // Other uncertainty is preserved; native turn completion never implies business acceptance.
+      const observed = this.store.job(request.dispatchId);
+      if (terminal.stopped !== true && observed?.cleanupError && !terminal.cleanupError) {
+        terminal.cleanupError = observed.cleanupError;
+        if (observed.stopEvidence) terminal.stopEvidence = observed.stopEvidence;
+      }
       this.store.update(request.dispatchId, terminal);
       this.active.delete(request.dispatchId); await this.finishPendingExit(request.dispatchId); this.releaseTracked(request.dispatchId);
     });
@@ -569,6 +598,7 @@ export class RemoteDaemon {
     const session = this.store.session(nativeId);
     if (!session || session.agent !== agent || session.cwd !== cwd) throw new Error('远端会话不存在或引擎/工作目录不符。');
     for (const job of this.store.jobs().filter(item => item.nativeId === nativeId)) if (job.status === 'running' || job.status === 'uncertain') await this.interrupt(job.dispatchId);
+    if (agent === 'dsh') throw new Error('DSH 暂不支持桥外会话交接。');
     const ref: NativeSessionRef = { agent, profile: 'default', nativeId }, info = await this.nativeSessions.prepareHandoff(ref);
     const resumeCommand = userHandoffCommand(this.dataDirectory, join(this.root, '.local', 'agent-presets'), this.config.engines[agent]!.agentCommand, info, this.nativeSessions.transcriptPath(ref), this.nativeSessions.leases.path);
     this.store.handoff(nativeId); return { stopped: true, nativeId, resumeCommand };

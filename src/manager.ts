@@ -958,6 +958,7 @@ export class SessionManager {
         if (preset.targetId !== 'local') throw new Error('主控只支持桥电脑预设。');
         if (busy() || this.store.getActive(message.userId)?.id !== target.id) throw new Error('准备期间会话或任务状态已改变，未切换。');
         if (JSON.stringify(target.preset) === JSON.stringify(preset)) { await reply(`当前已使用预设 ${preset.id}。`); return; }
+        if (preset.agent === 'dsh') throw new Error('DSH 目前只支持助手派工。');
         await this.switchAgent(target, preset.agent, message, { preset, model: preset.model });
         await reply(`主控已切换到预设 ${preset.id} · ${agentDisplayName(preset.agent)} · ${preset.model}，已新建会话并续接上下文；助手和定时保留。不受 CC Switch 切换影响，无需再 /new。`);
       } finally { this.modelChanges.delete(target.id); this.completionAvailable(); }

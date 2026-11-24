@@ -69,7 +69,7 @@ export async function runConfigured({ root, runDir, configPath, agent, evidence,
     finally { item.finishedAt = new Date().toISOString(); save(); }
     return item;
   };
-  const env = agentEnvironment(source), execution = { codex: new CodexAdapter(source.commands.codex, env), claude: new ClaudeAdapter(source.commands.claude, env) };
+  const env = agentEnvironment(source), execution = { codex: CodexAdapter.managed(env), claude: new ClaudeAdapter(source.commands.claude, env) };
   let catalog, runtime, manager, native, store, registry, deployments, conversation, host, bot, receive;
   const channelId = labPrefix + (source.platform === 'feishu' ? 'oc_lab_' + process.pid : String(800000000000000000n + BigInt(process.pid)));
   const wait = async (predicate, label, timeout = 240000) => {

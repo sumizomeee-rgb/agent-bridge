@@ -55,6 +55,19 @@ $second=Snapshot; $cpuAfter=CpuTimes
 [pscustomobject]@{before=$first.rows;after=$second.rows;elapsedMs=($second.at-$first.at);cpuBefore=$cpuBefore;cpuAfter=$cpuAfter} | ConvertTo-Json -Depth 4 -Compress
 `;
 const execute = promisify(execFile);
+
+export async function windowsBootTime(): Promise<number | null> {
+  if (process.platform !== 'win32') return null;
+  const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = "$ErrorActionPreference='Stop'; (Get-CimInstance Win32_OperatingSystem -Property LastBootUpTime).LastBootUpTime.ToUniversalTime().ToString('o')";
+  try {
+    const { stdout } = await execute(shell, ['-NoProfile', '-NonInteractive', '-Command', script],
+      { windowsHide: true, timeout: 5_000, maxBuffer: 4096 });
+    const boot = Date.parse(stdout.trim());
+    return Number.isFinite(boot) && boot > 0 && boot <= Date.now() ? boot : null;
+  } catch { return null; }
+}
+
 const number = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 function samples(value: unknown): ProcessSample[] {
   if (!Array.isArray(value)) throw new Error('invalid process samples');

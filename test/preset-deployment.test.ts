@@ -196,7 +196,7 @@ send({method:'turn/completed',params:{threadId:thread,turn:{id:'turn',status:'co
       assert.equal(agent, 'codex'); assert(request.preset); assert.equal(request.sessionVisibility, 'hidden');
       const env = { ...process.env, USERPROFILE: isolatedHome, HOME: isolatedHome, CODEX_HOME: undefined, CODEX_SQLITE_HOME: undefined, CLAUDE_CONFIG_DIR: undefined };
       return new PresetAgentAdapter(presetRuntime, request.preset, request.agentCommand, env, (configured, preparedEnv) =>
-        new CodexAdapter(configured, { ...preparedEnv, BRIDGE_CODEX_APP_SERVER: process.execPath }, (_nativeCommand, args, cwd, launchEnv) => {
+        CodexAdapter.managed({ ...preparedEnv, BRIDGE_CODEX_APP_SERVER: process.execPath }, (_nativeCommand, args, cwd, launchEnv) => {
           // Keep production preset/source preparation; the final child is a deterministic fake CLI, never the installed model runtime.
           const child = new JsonLineProcess(configured, args, cwd, launchEnv); track(child); return child;
         }), request.sessionVisibility);

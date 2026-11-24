@@ -157,7 +157,7 @@ test('工作区初始化和执行目标登记读contextWorkspace，工程执行c
   const runtime = new ControllerRuntime(f.config, { codex: f.codex, claude: f.claude }, f.registry, {
     targetCatalog: {
       async listTargets(workspace) { lookups.push(workspace); return []; },
-      async resolveTarget(workspace, id, agent, cwd) { lookups.push(workspace); return { id, label: id, transport: 'local', agent, agentCommand: f.config.commands[agent], cwd: cwd ?? f.source.cwd }; },
+      async resolveTarget(workspace, id, agent, cwd) { if (agent === 'dsh') throw new Error('DSH is not registered'); lookups.push(workspace); return { id, label: id, transport: 'local', agent, agentCommand: f.config.commands[agent], cwd: cwd ?? f.source.cwd }; },
       adapterFor: binding => binding.agent === 'codex' ? f.codex : f.claude,
       async handoff() { throw new Error('unused'); },
     }, pollIntervalMs: 60_000,

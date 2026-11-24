@@ -34,8 +34,8 @@ export const COMMANDS: CommandDefinition[] = [
     { type: 'boolean', name: 'refresh', description: '默认重新检查；关闭后查看已有检查' },
     { type: 'boolean', name: 'details', description: '展开完整检查信息；默认简要展示' },
   ] },
-  { name: 'default', help: '/default agentworker [电脑ID] [序号|follow|clear|preset 预设ID|codex 模型|claude 模型] [强度]：查看或设置各电脑默认助手', description: '查看或设置当前 Bot 各电脑的默认助手', options: [
-    { type: 'string', name: 'args', description: 'agentworker [电脑ID] [序号|follow|clear|preset 预设ID|codex 模型|claude 模型] [强度]', min_length: 1, max_length: 400 },
+  { name: 'default', help: '/default agentworker [电脑ID] [序号|follow|clear|preset 预设ID|codex 模型|claude 模型|dsh] [强度]：查看或设置各电脑默认助手', description: '查看或设置当前 Bot 各电脑的默认助手', options: [
+    { type: 'string', name: 'args', description: 'agentworker [电脑ID] [序号|follow|clear|preset 预设ID|codex 模型|claude 模型|dsh] [强度]', min_length: 1, max_length: 400 },
   ] },
   { name: 'presetlist', help: '/presetlist：查看可派发预设的口语别名，一行一条', description: '可派发预设清单与别名速查' },
   { name: 'housekeeper', contexts: ['dm'], help: '/housekeeper on|off|status：开启、关闭或查看事务巡视；默认关闭，每20分钟一次', description: '设置或查看当前 Bot 的事务巡视', options: [

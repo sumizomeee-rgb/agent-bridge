@@ -1,4 +1,4 @@
-import type { AgentName, EffortConfiguration, EffortMetadata } from './types.js';
+import type { WorkerAgentName, AgentName, EffortConfiguration, EffortMetadata } from './types.js';
 import { formatEffortEvidence } from './effort.js';
 import { discordPresentationText, type BridgePresentation } from './presentation.js';
 
@@ -6,11 +6,11 @@ export interface WorkCounts { running: number; queued: number }
 export interface ComputerOverview {
   targetId: string; label: string; transport: 'local' | 'ssh';
   connection: 'connected' | 'unreachable' | 'unknown'; checkedAt: string | null; reason?: string;
-  agents: Array<{ agent: AgentName; cli: 'ready' | 'unavailable' | 'unknown'; reason?: string }>;
+  agents: Array<{ agent: WorkerAgentName; cli: 'ready' | 'unavailable' | 'unknown'; reason?: string }>;
 }
 export interface WorkerOverview {
   workerId: string; conversationId: string; conversationTitle?: string;
-  targetId: string; targetLabel: string; agent: AgentName; title: string;
+  targetId: string; targetLabel: string; agent: WorkerAgentName; title: string;
   presetId?: string; presetLabel?: string;
   model: string | null; effort: string | null; nativeId: string | null;
   requestedEffort?: string | null; effortConfiguration?: EffortConfiguration | null; effortMetadata?: EffortMetadata | null;
@@ -35,7 +35,13 @@ function workerEffort(item: WorkerOverview): string {
   return formatEffortEvidence(item.effortMetadata ?? { actual: item.effort, requested: item.requestedEffort, configuration: item.effortConfiguration });
 }
 const dispatchLabel = (item: WorkerOverview): string => item.presetId ? `预设·${clean(item.presetLabel || item.presetId, 32)}` : '普通';
-const agentLabel = (agent: AgentName): string => agent === 'codex' ? 'Codex' : 'Claude Code';
+const agentLabel = (agent: WorkerAgentName): string => agent === 'codex' ? 'Codex' : agent === 'claude' ? 'Claude Code' : 'DSH';
+function workerHeading(item: WorkerOverview, index: number, items: readonly WorkerOverview[], compact = false): string {
+  const computer = item.targetId === 'local' ? '桥电脑' : clean(item.targetLabel, compact ? 40 : 120);
+  const model = item.model ? clean(item.model, compact ? 60 : 120).replace(/^gpt-/i, '') : '';
+  const fields = [dispatchLabel(item), computer, agentLabel(item.agent), model, workerEffort(item), shortWorkerId(item, items)];
+  return `${index + 1}. ${fields.filter(Boolean).join(' · ')}`;
+}
 const checkedTime = (value: string | null): string => {
   const parsed = value ? Date.parse(value) : NaN;
   return Number.isFinite(parsed) ? new Date(parsed).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '尚未检查';
@@ -130,11 +136,9 @@ export function workerOverview(items: readonly WorkerOverview[], scope: 'current
   const states = { queued: '⏳ 等待执行', running: '🔄 运行中', retiring: '✅ 本轮完成 · CLI 收尾中', completed: '✅ 已完成', failed: '❌ 失败', cancelled: '⏹ 已停止', uncertain: '⚠️ 待核对', idle: '💤 空闲', 'handed-off': '👤 已交给你', 'handoff-pending': '⚠️ 交接待确认' };
   return { title: view === 'history' ? `${label}的历史助手 · 共${items.length}个` : `${label}的直属助手 · 运行${running}个 · 等待${queued}轮${uncertain ? ` · 待核对${uncertain}个` : ''}${retiring ? ` · 收尾${retiring}个` : ''}`, tone: 'info', purpose: 'overview',
     blocks: sorted.length ? sorted.map((item, index) => {
-      const model = item.model ? clean(item.model, 60).replace(/^gpt-/i, '') : '模型未知';
-      const effort = workerEffort(item);
       const status = item.archivedAt && item.processStopped === true && !item.running && !item.queued ? '📁 已归档' : ['uncertain', 'handoff-pending', 'handed-off', 'retiring'].includes(item.status) ? states[item.status] : item.running ? states.running : item.queued ? states.queued : states[item.status];
       const elapsed = item.status === 'uncertain' ? '耗时未知' : item.running ? elapsedText(item.startedAt, now) : item.endedAt ? elapsedText(item.startedAt, Date.parse(item.endedAt)) : item.queued ? item.resultKnown && item.processStopped === false ? '等待上轮 CLI 退出' : '尚未开始' : '耗时未回报';
-      const lines = [`${index + 1}. ${dispatchLabel(item)} · ${clean(item.targetId === 'local' ? '桥电脑' : item.targetLabel, 40)} · ${agentLabel(item.agent)} · ${model} · ${effort} · ${shortWorkerId(item, items)}`,
+      const lines = [workerHeading(item, index, items, true),
         `${status} · ${elapsed}${item.queued ? ` · 等待${item.queued}轮` : ''}`, `任务：${clean(item.title, 70)}`];
       if (scope === 'all') lines.push(`主控：${clean(item.conversationTitle ?? item.conversationId, 40)}`);
       if (item.archivedAt) lines.push(`归档：${clean(item.archiveReason ?? '已确认停止，保留异常历史', 80)}`);
@@ -173,10 +177,7 @@ function workerDetails(items: readonly WorkerOverview[], scope: 'current' | 'all
     const elapsed = item.status === 'uncertain' ? '未知（状态待核对）' : item.running ? elapsedText(item.startedAt, now)
       : item.status === 'queued' || item.queued > 0 && item.status !== 'retiring' ? '尚未开始'
       : item.endedAt ? elapsedText(item.startedAt, Date.parse(item.endedAt)) : '未回报';
-    const model = item.model ? clean(item.model).replace(/^gpt-/i, '') || '模型未知' : '模型未知';
-    const effort = workerEffort(item);
-    const computer = item.targetId === 'local' ? '桥电脑' : clean(item.targetLabel);
-    const lines = [`${index + 1}. ${dispatchLabel(item)} · ${computer} · ${agentLabel(item.agent)} · ${model} · ${effort} · ${shortWorkerId(item, items)}`,
+    const lines = [workerHeading(item, index, items),
       `会话名：${clean(item.title, 80)}`, `电脑：${clean(item.targetLabel)} · target ID：${clean(item.targetId, 64)}`,
       `workerId：${clean(item.workerId, 256)}`, `原生会话 ID：${item.nativeId ? clean(item.nativeId, 256) : '未回报'}`];
     if (item.presetId) lines.push(`预设 ID：${clean(item.presetId, 96)}`);

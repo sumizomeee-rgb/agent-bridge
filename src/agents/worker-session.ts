@@ -112,7 +112,7 @@ export class WorkerSessionAdapter implements AgentAdapter {
   constructor(private readonly runtime: WorkerSessionRuntime, private readonly agent: AgentName, private readonly visibility: SessionVisibility,
     private readonly command: AgentCommand, private readonly env: NodeJS.ProcessEnv,
     private readonly factory: (command: AgentCommand, env: NodeJS.ProcessEnv) => AgentAdapter =
-      (command, env) => agent === 'codex' ? new CodexAdapter(command, env) : new ClaudeAdapter(command, env)) {}
+      (command, env) => agent === 'codex' ? CodexAdapter.managed(env) : new ClaudeAdapter(command, env)) {}
   async getModelInfo(cwd: string, context?: Pick<Conversation, 'id' | 'nativeId'>) {
     if (this.closed) throw abortError();
     const env = this.runtime.prepare(this.agent, context?.id ?? `metadata-${this.agent}-${this.visibility}`, context?.nativeId ?? null, this.visibility, this.env);
@@ -148,6 +148,7 @@ export class WorkerSessionAdapter implements AgentAdapter {
       // A completed report does not authorize forcing down a CLI that is still exiting.
       if (!stopOnlyReport || confirmed) { try { await adapter.close(); } catch (error) { cleanupError = error; } }
       if (confirmed && cleanupError === undefined && !turn.signal.aborted && !this.closed) {
+        nativeResult!.processStopped = true;
         this.unconfirmed.delete(id); this.active.delete(id); this.recordStopped(id); return nativeResult!;
       }
       if (success && nativeResult && cleanupError !== undefined && !turn.signal.aborted && !this.closed) {
@@ -176,9 +177,14 @@ export class WorkerSessionAdapter implements AgentAdapter {
       } catch {}
     }
     if (this.unconfirmed.has(id)) {
-      try { const adapter = this.active.get(id); if (await adapter?.confirmStopped?.(id) === true) {
-        await adapter?.close(); this.unconfirmed.delete(id); this.active.delete(id); this.recordStopped(id);
-      } } catch {}
+      try {
+        const adapter = this.active.get(id);
+        if (adapter && await adapter.confirmStopped?.(id) === true && this.active.get(id) === adapter) {
+          await adapter.close();
+          if (this.active.get(id) !== adapter) return false;
+          this.unconfirmed.delete(id); this.active.delete(id); this.recordStopped(id);
+        }
+      } catch {}
     }
     return this.stopped.has(id) && !this.active.has(id) && !this.unconfirmed.has(id);
   }

@@ -3,7 +3,8 @@ import { pruneWorkerPluginCatalogCaches } from './cache-retention.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import type { AgentAdapter, AgentName, AgentTurn, BridgeConfig, Conversation } from '../types.js';
+import type { WorkerAgentName, WorkerTurn, WorkerAdapter, AgentAdapter, AgentName, AgentTurn, BridgeConfig, Conversation } from '../types.js';
+import { isWorkerAgent, workerImageInput } from '../types.js';
 import { rebindTaskOrigin, type TaskContextFile, type TaskOrigin, type TaskRegistry, type TaskTerminalStatus } from '../tasks.js';
 import { ControllerStore } from './store.js';
 import { parseWorkerDefaultCommand, workerChoice, workerChoiceText, workerDefaultUsage, workerTargetId, type WorkerChoice } from './worker-selection.js';
@@ -12,7 +13,7 @@ import { resolveDefaultModel, validateEffort } from '../effort.js';
 import type { NativeSessionRef } from '../native-sessions.js';
 import type { WorkCounts, WorkerOverview } from '../overview.js';
 import { observeActivity } from '../agents/activity.js';
-import { completedResultFromError, stopEvidenceFromError, isObject } from '../agents/process.js';
+import { completedResultFromError, stopEvidenceFromError, isObject, type AgentRetirementFailure } from '../agents/process.js';
 import { DeliveryPreparationError, ScheduledMessageDeferredError, executionErrorEvidence } from '../delivery-errors.js';
 import { completedRetirementFailure } from '../agents/retirement.js';
 import { sessionVisibility } from '../agents/worker-session.js';
@@ -25,6 +26,7 @@ import { harnessText } from '../harness.js';
 import { controllerWorkerReport, mentionsPolicyDenial } from './worker-report.js';
 import { ExecutorMessenger, type MessagePeer } from './executor-messenger.js';
 import { projectRoot } from '../config.js';
+import { windowsBootTime } from '../host-status.js';
 import type { ExecutionTargetBinding } from '../remote/types.js';
 
 const workerInstruction = harnessText('worker.execution');
@@ -90,6 +92,8 @@ export class ControllerRuntime {
   private readonly preparations = new Map<string, { agent: AgentName; abort: AbortController; done: Promise<unknown> }>();
   private readonly dispatches = new Map<string, { fingerprint: string; promise: Promise<unknown> }>();
   private readonly unconfirmedStops = new Set<string>();
+  private readonly pendingRemoteResults = new Set<string>();
+  private readonly remoteResultChecks = new Set<string>();
   private readonly recoveredLocalStops = new Set<string>();
   private readonly feedbackPublications = new Map<string, Promise<void>>();
   private readonly messageDeliveries = new Set<Promise<void>>();
@@ -220,10 +224,11 @@ export class ControllerRuntime {
     this.preparations.set(target.id, { agent: targetAgent, abort, done });
     try { return await done; } finally { this.preparations.delete(target.id); }
   }
-  private adapter(worker: ControllerWorker): AgentAdapter {
+  private adapter(worker: ControllerWorker): WorkerAdapter {
     if (worker.target && this.callbacks.targetCatalog) return this.callbacks.targetCatalog.adapterFor(worker.target);
     if (worker.target?.preset) throw new Error('预设执行目标服务未配置，拒绝改为普通配置执行');
     if (worker.target?.transport === 'ssh') throw new Error('远端执行目标服务未配置，拒绝改为本机执行');
+    if (worker.agent === 'dsh') throw new Error('DSH 只在已登记的远端执行。');
     return this.adapters[worker.agent];
   }
   private retirementPending(workerId: string): boolean {
@@ -231,18 +236,19 @@ export class ControllerRuntime {
   }
   private localExitConfirmed(job: ControllerJob): boolean {
     const pid = job.stopEvidence?.pid ?? job.nativeResult?.stopEvidence?.pid;
-    if (!pid) return false;
+    if (!pid || !Number.isSafeInteger(pid) || pid < 1) return false;
     try { process.kill(pid, 0); return false; }
     catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
   }
   private async validateWorkerSelection(worker: ControllerWorker, execution: NonNullable<ControllerJob['execution']> = { model: worker.model, effort: worker.effort, ...(worker.modelPolicy ? { modelPolicy: worker.modelPolicy } : {}) }): Promise<void> {
+    if (worker.agent === 'dsh' && !worker.target?.preset && execution.model) throw new Error('普通 DSH 使用目标机 profile 的默认模型。');
     if (worker.target?.preset) {
       const adapter = this.adapter(worker);
       if (!adapter.preparePreset) throw new Error('当前执行器未支持预设快照，未派发。');
       await adapter.preparePreset(worker.id, worker.nativeId);
     }
     if (!execution.effort) return;
-    const target: Conversation = { id: worker.id, userId: worker.origin.userId, agent: worker.agent,
+    const target: Conversation<WorkerAgentName> = { id: worker.id, userId: worker.origin.userId, agent: worker.agent,
       nativeId: worker.nativeId, model: execution.model, effort: execution.effort, cwd: worker.cwd,
       title: worker.title, createdAt: worker.createdAt, updatedAt: worker.updatedAt };
     await validateEffort(this.adapter(worker), target, execution.effort);
@@ -268,14 +274,15 @@ export class ControllerRuntime {
     if (value === undefined || value === 'default') return inherited;
     const model = text(value, '模型', 200); if (!isModelId(model)) throw new Error('模型标识无效'); return model;
   }
-  private async defaultWorkerModel(turn: AgentTurn, agent: AgentName): Promise<string> {
+  private async defaultWorkerModel(turn: AgentTurn, agent: WorkerAgentName): Promise<string | null> {
+    if (agent === 'dsh') return null;
     const inherited = agent === turn.conversation.agent ? turn.conversation.model ?? turn.conversation.actualModel : null;
     const model = inherited ?? this.config.defaultModels?.[agent]
       ?? (await this.adapters[agent].getModelInfo?.(turn.conversation.cwd))?.defaultModel;
     if (!model || model === 'default' || !isModelId(model)) throw new Error('无法确定桥的助手默认模型，本次未派发；请明确 model 或配置 defaultModels。');
     return model;
   }
-  private selectedWorkerEffort(value: unknown, agent: AgentName, inherited: string | null): string | null {
+  private selectedWorkerEffort(value: unknown, agent: WorkerAgentName, inherited: string | null): string | null {
     if (value === undefined) return inherited;
     if (value === 'default') return null;
     const effort = text(value, '思考强度', 32);
@@ -376,8 +383,9 @@ export class ControllerRuntime {
     this.lastWorkCounts = signature;
     try { await this.callbacks.onWorkCountsChanged?.(counts); } catch (error) { this.lastWorkCounts = undefined; this.error(error); }
   }
-  private async resolveTarget(workspace: string, targetId: string, agent: AgentName, cwd?: string): Promise<ExecutionTargetBinding> {
+  private async resolveTarget(workspace: string, targetId: string, agent: WorkerAgentName, cwd?: string): Promise<ExecutionTargetBinding> {
     if (this.callbacks.targetCatalog) return this.callbacks.targetCatalog.resolveTarget(this.config.contextWorkspace ?? this.config.workspace, targetId, agent, cwd ?? (targetId === 'local' ? workspace : undefined));
+    if (agent === 'dsh') throw new Error('桥电脑未登记 DSH。');
     if (targetId !== 'local') throw new Error('远端执行目标服务未配置');
     const directory = cwd ?? workspace;
     if (!isAbsolute(directory) || /[\r\n]/.test(directory) || !statSync(directory).isDirectory()) throw new Error('工作目录必须是本机已有目录的绝对路径');
@@ -408,6 +416,13 @@ export class ControllerRuntime {
     if (!worker || !this.workerScope(worker, origin)) throw new Error('子 Agent 不属于当前用户和父会话');
     return worker;
   }
+  private canArchiveOldWorker(worker: ControllerWorker, origin: TaskOrigin): boolean {
+    if (origin.groupContext || worker.origin.userId !== origin.userId || worker.blocked !== true
+      || worker.ownership === 'user' || worker.supersededBy || worker.handoffPending
+      || worker.adoption?.status === 'pending' || this.active.has(worker.id) || this.retirementPending(worker.id)) return false;
+    const jobs = this.store.jobs(worker.id);
+    return jobs.some(job => job.status === 'uncertain') && !jobs.some(job => job.status === 'queued' || job.status === 'running');
+  }
   private scheduleScope(value: ControllerSchedule, origin: TaskOrigin): boolean {
     return value.origin.userId === origin.userId && value.origin.channelId === origin.channelId
       && (!!this.callbacks.currentScheduleConversation || value.origin.conversationId === origin.conversationId && pathKey(value.origin.cwd) === pathKey(origin.cwd));
@@ -435,10 +450,13 @@ export class ControllerRuntime {
       ...(value.message ? { targetId: value.message.target.id, delivery: 'direct', invokesModel: false } : {}),
       textPreview: listText(value.text, details ? 4096 : 256), textPreviewTruncated: value.text.length > (details ? 4096 : 256) };
   }
-  private images(turn: AgentTurn, value: unknown, worker?: ControllerWorker): string[] {
-    const current = [...turn.imagePaths, ...(turn.input ?? []).flatMap(input => input.type === 'localImage' ? [input.path] : [])];
-    const candidates = value === undefined ? turn.imagePaths : value;
+  private images(turn: AgentTurn, agent: WorkerAgentName, value: unknown, worker?: ControllerWorker): string[] {
+    const acceptsImages = workerImageInput[agent];
+    const candidates = value === undefined ? (acceptsImages ? turn.imagePaths : []) : value;
     if (!Array.isArray(candidates) || candidates.length > 32) throw new Error('图片路径必须是至多 32 项的数组');
+    if (candidates.length === 0) return [];
+    if (!acceptsImages) throw new Error('此助手执行入口只接收文字，未发送图片。');
+    const current = [...turn.imagePaths, ...(turn.input ?? []).flatMap(input => input.type === 'localImage' ? [input.path] : [])];
     const allowed = new Set([...current, ...(worker?.imagePaths ?? [])].map(pathKey));
     return [...new Set(candidates.map(value => {
       const path = text(value, '图片路径', 8192);
@@ -501,7 +519,9 @@ export class ControllerRuntime {
     for (const job of this.store.jobs().filter(job => !['queued', 'running'].includes(job.status) && job.taskId)) {
       if (!this.config.allowedUserIds.includes(job.origin.userId)) continue;
       const task = this.registry.getTask(job.taskId!);
-      if (task && ['registered', 'running'].includes(task.status)) {
+      const missingReconciliation = job.remoteDispatchReconciled && job.status !== 'uncertain'
+        && task?.status === 'failed' && !this.registry.completionById(job.taskId!);
+      if (task && (['registered', 'running'].includes(task.status) || missingReconciliation)) {
         await this.finish(this.store.getWorker(job.workerId)!, job, job.status, job.result ?? '子任务已结束，但没有保存结果正文。');
       }
     }
@@ -509,6 +529,7 @@ export class ControllerRuntime {
       if (!this.config.allowedUserIds.includes(worker.origin.userId)) continue;
       const uncertain = this.store.jobs(worker.id).filter(job => job.status === 'uncertain');
       if (!worker.blocked && uncertain.length) { worker.blocked = true; this.store.saveWorker(worker); }
+      if (uncertain.some(job => this.remoteResultPending(worker, job))) this.pendingRemoteResults.add(worker.id);
       // Rebuild observation from durable jobs; a restart must not discard pending exit checks.
       if (worker.ownership !== 'user' && !worker.handoffPending
         && (this.retirementPending(worker.id) || uncertain.some(job => job.processStopped !== true))) {
@@ -531,7 +552,7 @@ export class ControllerRuntime {
     this.timer.unref();
   }
   /** One compact, machine-grouped discovery call; registration is not live model availability. */
-  async workerChoices(filter: { targetId?: string; agent?: AgentName; query?: string; includePresets?: boolean; refresh?: boolean; details?: boolean } = {}) {
+  async workerChoices(filter: { targetId?: string; agent?: WorkerAgentName; query?: string; includePresets?: boolean; refresh?: boolean; details?: boolean } = {}) {
     const workspace = this.config.contextWorkspace ?? this.config.workspace;
     const targets = this.callbacks.targetCatalog ? await this.callbacks.targetCatalog.listTargets(workspace, filter.refresh !== false)
       : [{ id: 'local', label: '桥电脑', transport: 'local' as const, engines: ['codex', 'claude'] as AgentName[], availability: 'local' as const }];
@@ -540,14 +561,14 @@ export class ControllerRuntime {
     const computers = targets.filter(target => !filter.targetId || target.id === filter.targetId).map(target => ({
       targetId: target.id, label: target.label, availability: target.availability, defaultAssistant: this.store.workerDefault(target.id),
       assistants: [
-        ...target.engines.filter(agent => !filter.agent || agent === filter.agent).map(agent => ({ kind: 'ordinary' as const, agent, modelRequired: true })),
+        ...target.engines.filter(agent => !filter.agent || agent === filter.agent).map(agent => ({ kind: 'ordinary' as const, agent, modelRequired: agent !== 'dsh' })),
         ...presets.filter(preset => preset.targetId === target.id && (filter.details || preset.enabled)).map(preset => ({
           kind: 'preset' as const, presetId: preset.id, label: preset.aliases[0], agent: preset.agent, model: preset.model,
           ...(filter.details ? { aliases: preset.aliases, enabled: preset.enabled, ...(preset.reason ? { reason: preset.reason } : {}) } : {}),
         })),
       ],
     }));
-    return { computers, note: '电脑与助手是登记清单，不代表实时在线或模型调用已验证。default 使用该电脑保存的选择；远端未设置时拒绝。普通助手明确指定模型；详情与实时检查按需查询。' };
+    return { computers, note: '电脑与助手是登记清单，不代表实时在线或模型调用已验证。default 使用该电脑保存的选择；远端未设置时拒绝。普通 Codex、Claude 明确指定模型，普通 DSH 使用目标机配置；详情与实时检查按需查询。' };
   }
   async workerDefaultCommand(argument: string): Promise<string> {
     if (this.closed || this.stopping || this.isDraining()) throw new Error('桥正在关闭或重启，暂不能修改默认助手。');
@@ -568,9 +589,9 @@ export class ControllerRuntime {
       const saved = this.store.workerDefault(command.targetId!);
       if (!saved) return `已清除${target.label} [${target.targetId}]默认助手：未设置。`;
       if (saved.kind === 'follow') return `已设置${target.label} [${target.targetId}]默认助手：跟随当前主控的后端、模型和强度。`;
-      const agentName = (agent: AgentName) => agent === 'claude' ? 'Claude' : 'Codex';
+      const agentName = (agent: WorkerAgentName) => agent === 'claude' ? 'Claude' : agent === 'codex' ? 'Codex' : 'DSH';
       const effort = saved.effort ? ` · 强度 ${saved.effort}` : '';
-      if (saved.kind === 'ordinary') return `已设置${target.label} [${target.targetId}]默认普通助手：${agentName(saved.agent)} · ${saved.model}${effort}。`;
+      if (saved.kind === 'ordinary') return `已设置${target.label} [${target.targetId}]默认普通助手：${agentName(saved.agent)} · ${saved.model ?? 'CLI 默认模型'}${effort}。`;
       const preset = target.assistants.filter(item => item.kind === 'preset').find(item => item.presetId === saved.presetId)!;
       return `已设置${target.label} [${target.targetId}]默认助手：${preset.label ?? saved.presetId}（${agentName(preset.agent)} · ${preset.model}${effort}）。`;
     }
@@ -600,6 +621,7 @@ export class ControllerRuntime {
         label: `预设 ${item.label ?? item.presetId} · ${item.agent} · ${item.model} [${item.presetId}]` });
     }
     const ordinary = await Promise.all(computer.assistants.filter(item => item.kind === 'ordinary').map(async item => {
+      if (item.agent === 'dsh') return [{ choice: workerChoice({ kind: 'ordinary', agent: 'dsh' }), label: '普通 dsh · CLI 默认模型' }];
       try {
         const binding = await this.callbacks.targetCatalog?.resolveTarget(workspace, computer.targetId, item.agent);
         const adapter = binding ? this.callbacks.targetCatalog!.adapterFor(binding) : this.adapters[item.agent];
@@ -616,6 +638,10 @@ export class ControllerRuntime {
     if (assistant !== undefined && ['agent', 'model', 'presetId'].some(key => args[key] !== undefined)) throw new Error('assistant 与旧版 agent/model/presetId 参数不能混用。');
     if (assistant === undefined && args.presetId !== undefined) return args; // Cached old tools may infer the machine from an explicit preset.
     if (assistant === undefined && (args.agent !== undefined || args.model !== undefined)) {
+      if (args.agent === 'dsh') {
+        workerChoice({ kind: 'ordinary', agent: args.agent, model: args.model, effort: args.effort });
+        return { ...args, agent: 'dsh', model: undefined, effort: args.effort ?? 'default' };
+      }
       if (targetId !== 'local' && (args.agent === undefined || typeof args.model !== 'string' || args.model === 'default'))
         throw new Error('远端普通助手必须明确指定 agent 和 model；或使用 assistant.kind=default 选择该电脑已设置的默认。');
       return targetId === 'local' ? args : { ...args, effort: args.effort ?? 'default' };
@@ -633,7 +659,7 @@ export class ControllerRuntime {
     if (isObject(assistant) && assistant.effort !== undefined && args.effort !== undefined) throw new Error('effort 只能指定一次。');
     const effort = args.effort ?? choice.effort ?? 'default';
     return choice.kind === 'preset' ? { ...args, targetId, presetId: choice.presetId, effort }
-      : { ...args, targetId, agent: choice.agent, model: choice.model, effort };
+      : { ...args, targetId, agent: choice.agent, model: choice.model ?? undefined, effort };
   }
   /** No model or worker is needed for owner-maintained Markdown. */
   private async initializeDocuments(turn: AgentTurn): Promise<unknown> {
@@ -804,11 +830,11 @@ export class ControllerRuntime {
     if (name === 'bridge_list_targets') {
       const args = object(input, ['refresh', 'targetId', 'agent', 'query', 'includePresets', 'details']);
       if (args.refresh !== undefined && typeof args.refresh !== 'boolean') throw new Error('refresh 必须是布尔值');
-      if (args.agent !== undefined && args.agent !== 'codex' && args.agent !== 'claude') throw new Error('agent 无效');
+      if (args.agent !== undefined && !isWorkerAgent(args.agent)) throw new Error('agent 无效');
       if (args.includePresets !== undefined && typeof args.includePresets !== 'boolean') throw new Error('includePresets 必须是布尔值');
       if (args.details !== undefined && typeof args.details !== 'boolean') throw new Error('details 必须是布尔值');
       const view = await this.workerChoices({ ...(args.targetId === undefined ? {} : { targetId: workerTargetId(args.targetId) }),
-        ...(args.agent === undefined ? {} : { agent: args.agent as AgentName }), ...(args.query === undefined ? {} : { query: text(args.query, '预设查询', 200) }),
+        ...(args.agent === undefined ? {} : { agent: args.agent as WorkerAgentName }), ...(args.query === undefined ? {} : { query: text(args.query, '预设查询', 200) }),
         includePresets: args.includePresets !== false, refresh: args.refresh !== false, details: args.details === true });
       if (key) this.store.saveCall(key, fingerprint, view);
       return view;
@@ -822,6 +848,7 @@ export class ControllerRuntime {
         throw new Error('只能交接已确认空闲的子 Agent；活动、排队或未知任务需要先处理');
       }
       if (!worker.nativeId) throw new Error('子 Agent 尚未建立真实原生会话，不能交接');
+      if (worker.agent === 'dsh') throw new Error('DSH 目前支持桥内续聊。');
       if (!this.callbacks.targetCatalog) throw new Error('桥尚未配置会话交接服务');
       const binding = worker.target ?? await this.resolveTarget(worker.cwd, 'local', worker.agent, worker.cwd);
       const initial = { workerId: worker.id, target: binding, nativeId: worker.nativeId, status: 'handing-off' };
@@ -861,13 +888,20 @@ export class ControllerRuntime {
     }
     if (name === 'bridge_cancel_worker') {
       const args = object(input, ['workerId', 'reason']);
-      const worker = this.ownedWorker(origin, args.workerId);
+      const worker = this.store.getWorker(text(args.workerId, 'workerId', 256));
+      if (!worker || !this.workerScope(worker, origin) && !this.canArchiveOldWorker(worker, origin)) {
+        throw new Error('子 Agent 不属于当前用户和父会话，或不符合旧会话异常助手归档条件');
+      }
+      const currentConversation = this.workerScope(worker, origin);
       this.assertBridgeOwnership(worker);
       const reason = args.reason === undefined ? '主控取消了此子 Agent 的任务' : text(args.reason, '取消原因', 4096);
       const scope = worker.target?.transport === 'ssh' ? 'remote-agent-process' : 'local-agent-process';
       const initial = { workerId: worker.id, status: 'cancelling', stopped: false, scope, target: worker.target ?? null, nativeId: worker.nativeId };
-      this.store.transaction(() => { this.requestCancellation(worker.id, reason); if (key) this.store.saveCall(key, fingerprint, initial); });
-      const stopped = await this.stopWorker(worker.id, reason);
+      this.store.transaction(() => {
+        if (currentConversation) this.requestCancellation(worker.id, reason);
+        if (key) this.store.saveCall(key, fingerprint, initial);
+      });
+      const stopped = currentConversation ? await this.stopWorker(worker.id, reason) : await this.confirmUncertainWorkerStopped(worker);
       const archived = stopped ? this.store.archiveStoppedWorker(worker.id, reason) : null;
       await this.workCountsChanged();
       const result = { workerId: worker.id, status: stopped ? 'cancelled' : 'uncertain', stopped, scope, target: worker.target ?? null, nativeId: worker.nativeId,
@@ -890,7 +924,7 @@ export class ControllerRuntime {
         if (this.store.jobs(worker.id).some(job => job.status === 'uncertain' && job.nativeResult)) throw new Error('【桥】报告已保存，会话待核对；请先核对退出状态和已发生的操作。');
         throw new Error('此子 Agent 上一轮结果未知，已暂停；不能自动续接旧原生会话。请新起核查子 Agent，确认进程及已发生的操作。旧任务不会自动重做。');
       }
-      const images = this.images(turn, args.imagePaths, worker);
+      const images = this.images(turn, worker.agent, args.imagePaths, worker);
       const prompt = text(args.prompt, '任务内容', 128 * 1024);
       const active = this.active.get(worker.id);
       const unsettled = active && this.store.getJob(active.job.id)?.status === 'running';
@@ -1009,18 +1043,20 @@ export class ControllerRuntime {
       if (!presetTarget && args.agent === undefined && turn.conversation.agent === 'external')
         throw new Error('外部主控不能作为执行助手；请将该电脑默认助手登记为 ordinary 或 preset，或明确选择助手。');
       const agent = presetTarget?.agent ?? (args.agent === undefined ? turn.conversation.agent : args.agent);
-      if (agent !== 'codex' && agent !== 'claude') throw new Error('agent 必须是 codex 或 claude');
+      if (!isWorkerAgent(agent)) throw new Error('agent 必须是已登记的执行引擎');
       target = presetTarget ?? await this.resolveTarget(turn.conversation.cwd, args.targetId === undefined ? 'local' : text(args.targetId, '执行目标', 256), agent,
         args.cwd === undefined ? undefined : text(args.cwd, '工作目录', 8192));
       target = { ...target, sessionVisibility: sessionVisibility(args.sessionVisibility) ?? 'hidden' };
       if (target.agent !== agent || target.id !== (presetTarget?.id ?? args.targetId ?? 'local')) throw new Error('执行目标服务返回的电脑或引擎与请求不一致');
       if (target.transport === 'local' && (!isAbsolute(target.cwd) || /[\r\n]/.test(target.cwd) || !statSync(target.cwd).isDirectory())) throw new Error('工作目录必须是本机已有目录的绝对路径');
+      if (agent === 'dsh' && target.preset && target.sessionVisibility === 'visible') throw new Error('DSH 预设仅支持隐藏会话。');
+      const imagePaths = this.images(turn, agent, args.imagePaths);
       const model = presetTarget?.preset?.model ?? (args.model === undefined || args.model === 'default' ? await this.defaultWorkerModel(turn, agent) : this.selectedWorkerModel(args.model, null));
       const effort = this.selectedWorkerEffort(args.effort, agent, !presetTarget && agent === turn.conversation.agent
         ? turn.effort ?? turn.conversation.effort ?? turn.conversation.actualEffort ?? null : null);
       preparedWorker = { id: randomUUID(), origin, agent, model, actualModel: null, target, ownership: 'bridge',
         effort, cwd: target.cwd, title: text(args.title, '任务名称', 1024), nativeId: null,
-        imagePaths: this.images(turn, args.imagePaths), wakeAllowed: true, blocked: false,
+        imagePaths, wakeAllowed: true, blocked: false,
         createdAt: this.timestamp(), updatedAt: this.timestamp() };
       text(args.prompt, '任务内容', 128 * 1024);
       await this.validateWorkerSelection(preparedWorker);
@@ -1058,11 +1094,12 @@ export class ControllerRuntime {
         if (!Number.isSafeInteger(resultOffset) || Number(resultOffset) < 0 || !details && args.resultOffset !== undefined) throw new Error('resultOffset 仅用于指定助手的结果分页。');
         const limit = args.limit ?? 10, offset = args.offset ?? 0, view = args.view ?? 'all';
         if (!Number.isSafeInteger(limit) || Number(limit) < 1 || Number(limit) > 20
-          || !Number.isSafeInteger(offset) || Number(offset) < 0 || !['all', 'active'].includes(String(view))) throw new Error('助手分页参数无效。');
+          || !Number.isSafeInteger(offset) || Number(offset) < 0 || !['all', 'active', 'abnormal'].includes(String(view))) throw new Error('助手分页参数无效。');
+        if (view === 'abnormal' && (details || origin.groupContext)) throw new Error('跨会话异常助手仅支持私聊列表查询。');
         const all = details ? [this.ownedWorker(origin, args.workerId)] : this.store.workers()
-          .filter(worker => this.workerScope(worker, origin))
-          .filter(worker => view === 'all' || worker.blocked || this.retirementPending(worker.id)
-            || this.store.jobs(worker.id).some(job => ['queued', 'running', 'uncertain'].includes(job.status)))
+          .filter(worker => view === 'abnormal' ? !worker.archivedAt && this.canArchiveOldWorker(worker, origin)
+            : this.workerScope(worker, origin) && (view === 'all' || worker.blocked || this.retirementPending(worker.id)
+              || this.store.jobs(worker.id).some(job => ['queued', 'running', 'uncertain'].includes(job.status))))
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
         const workers = details ? all : all.slice(Number(offset), Number(offset) + Number(limit));
         let previewBytes = 8 * 1024;
@@ -1071,8 +1108,11 @@ export class ControllerRuntime {
         };
         result = { total: all.length, hasMore: !details && Number(offset) + workers.length < all.length,
           nextOffset: !details && Number(offset) + workers.length < all.length ? Number(offset) + workers.length : null,
-          details: 'bridge_list_workers({workerId}) 展开结果与回执；view=active 仅查看活动助手。定时计划用 bridge_list_schedules。', workers: workers.map(worker => {
+          details: view === 'abnormal' ? '仅显示同一用户待归档的异常助手；明确要求清理后，对指定 ID 使用 bridge_cancel_worker。'
+            : 'bridge_list_workers({workerId}) 展开结果与回执；view=active 仅查看活动助手。定时计划用 bridge_list_schedules。', workers: workers.map(worker => {
           const jobs = this.store.jobs(worker.id);
+          if (view === 'abnormal') return { workerId: worker.id, title: listText(worker.title, 160), agent: worker.agent,
+            targetId: worker.target?.id ?? 'local', processStopped: jobs.filter(job => job.status === 'uncertain').every(job => job.processStopped === true) };
           const latest = worker.blocked ? jobs.findLast(job => job.status === 'uncertain') ?? jobs.at(-1)
             : jobs.findLast(job => ['completed', 'failed'].includes(job.status) && !!job.nativeResult && job.processStopped === false) ?? latestWorkerJob(jobs);
           const currentJob = jobs.find(job => job.status === 'running') ?? latest;
@@ -1247,7 +1287,7 @@ export class ControllerRuntime {
       job = this.store.getJob(job.id)!; state.job = job;
       if (!job.taskId) this.register(worker, job);
       job = this.store.getJob(job.id)!; state.job = job;
-      const conversation: Conversation = { id: worker.id, userId: worker.origin.userId, agent: worker.agent, nativeId: worker.nativeId,
+      const conversation: Conversation<WorkerAgentName> = { id: worker.id, userId: worker.origin.userId, agent: worker.agent, nativeId: worker.nativeId,
         model: worker.model, ...worker.modelPolicy ? { modelPolicy: worker.modelPolicy } : {}, actualModel: worker.actualModel, effort: worker.effort, actualEffort: worker.actualEffort ?? null, title: worker.title, cwd: worker.cwd,
         createdAt: worker.createdAt, updatedAt: this.timestamp() };
       const previous = this.store.jobs(worker.id).filter(value => value.id !== job.id && !['queued', 'cancelled'].includes(value.status)).at(-1);
@@ -1258,10 +1298,11 @@ export class ControllerRuntime {
       const communication = !worker.nativeId && !['workspace-context', 'housekeeper'].includes(job.origin.purpose ?? '')
         ? harnessText('worker.controller_messages', { worker_id: worker.id,
           readme: worker.target?.remoteRoot ? worker.target.remoteRoot + '/README.md' : projectRoot + '/executor/README.md' }) : '';
-      const turn: AgentTurn = { conversation, text: communication + (job.origin.purpose === 'housekeeper' ? '' : job.origin.purpose === 'workspace-context' ? workspaceWorkerInstruction : (!worker.nativeId ? workerInstruction : '')
+      const turn: WorkerTurn = { conversation, text: communication + (job.origin.purpose === 'housekeeper' ? '' : job.origin.purpose === 'workspace-context' ? workspaceWorkerInstruction : (!worker.nativeId ? workerInstruction : '')
           + (worker.target?.transport === 'ssh' ? (!worker.nativeId && worker.target.remoteRoot ? harnessText('worker.remote_output_guidance', { remote_root: worker.target.remoteRoot }) : '') : workspaceOutputGuidance(this.config.contextWorkspace ?? this.config.workspace))) + (!worker.nativeId && !['housekeeper', 'workspace-context'].includes(job.origin.purpose ?? '') ? harnessText('worker.concise_delivery') : '') + recovery + job.prompt, imagePaths: job.imagePaths,
         ...(worker.effort ? { effort: worker.effort } : {}), ...(job.origin.purpose === 'housekeeper' ? { readOnly: true } : {}), signal: state.abort.signal, onProgress: () => {}, acceptSupplements: true, dispatchId: job.id, recovering: state.recovering === true,
         onReady: () => { state.ready = true; this.pumpSupplements(workerId, state); },
+        onRetirementFailure: failure => this.recordRetirementFailure(job.id, failure),
         onActivity: activity => {
           if (!state.executing || state.abort.signal.aborted) return;
           const current = this.store.getJob(job.id); if (!current || current.status !== 'running') return;
@@ -1301,7 +1342,7 @@ export class ControllerRuntime {
             handoffs.claimRepair(owner, job.origin.channelId, job.id);
             // Same registered worker, native session, model and job; only rewrite its completed receipt.
             // The durable claim above prevents restart/recovery from replaying an unknown repair.
-            const repair: AgentTurn = { ...prepared, conversation: { ...prepared.conversation, nativeId: result.nativeId },
+            const repair: WorkerTurn = { ...prepared, conversation: { ...prepared.conversation, nativeId: result.nativeId },
               recovering: false, acceptSupplements: false, imagePaths: [], dispatchId: job.id + ':summary-repair',
               text: workspaceWorkerInstruction + harnessText('worker.initialization_repair_failed', { error: error.message })
                 + harnessText('worker.continuation_repair')
@@ -1379,22 +1420,39 @@ export class ControllerRuntime {
     const supplements = this.store.supplements(job.id);
     if (supplements.length) result += '\n\n当前轮补充接收记录：\n' + supplements.map(value => `${value.id}: ${value.status}${value.reason ? ` · ${value.reason}` : ''}`).join('\n');
     this.store.transaction(() => {
-      this.store.setJob(job.id, status, { taskId, result });
+      const reconciled = job.remoteDispatchReconciled && status !== 'uncertain';
+      this.store.setJob(job.id, status, { taskId, result, ...(reconciled ? {
+        remoteDispatchReconciled: true, processStopped: true, nativeResult: job.nativeResult,
+        stopEvidence: job.stopEvidence, cleanupError: job.cleanupError, interrupted: status === 'failed',
+      } : {}) });
+      if (reconciled && !this.store.jobs(worker.id).some(value => value.status === 'uncertain')) {
+        const current = this.store.getWorker(worker.id)!;
+        if (current.blocked) {
+          this.cancelInterruptedQueue(worker.id);
+          current.blocked = false; this.store.saveWorker(current);
+        }
+      }
       const plan = job.scheduleId ? this.store.getSchedule(job.scheduleId) : null;
       if (plan) { plan.status = status as ControllerSchedule['status']; plan.taskId = taskId;
         plan.updatedAt = this.timestamp(); if (status === 'failed' || status === 'uncertain') plan.error = listText(result, 1024);
+        else if (reconciled) delete plan.error;
         this.store.saveSchedule(plan); }
     });
     const terminal: TaskTerminalStatus = status === 'uncertain' || status === 'failed' ? 'failed' : status === 'cancelled' ? 'cancelled' : 'completed';
     const current = this.store.getWorker(worker.id)!;
-    if (status === 'uncertain') { current.blocked = true; this.store.saveWorker(current); }
+    if (status === 'uncertain') {
+      current.blocked = true; this.store.saveWorker(current);
+      if (this.remoteResultPending(current, this.store.getJob(job.id)!)) this.pendingRemoteResults.add(worker.id);
+    }
     if (mentionsPolicyDenial(result)) {
       try { await this.callbacks.onPolicyReport?.({ origin: job.origin, workerId: worker.id, jobId: job.id, taskId, taskTitle: worker.title }); }
       catch (error) { this.error(error); }
     }
     const controllerResult = controllerWorkerReport(result);
-    const changed = this.registry.acceptObservedResult(taskId, terminal,
-      `workerId: ${worker.id}\njobId: ${job.id}\n子 Agent: ${worker.agent}\n原生会话: ${current.nativeId ?? '尚未建立'}\n\n${controllerResult}`, result);
+    const report = `workerId: ${worker.id}\njobId: ${job.id}\n子 Agent: ${worker.agent}\n原生会话: ${current.nativeId ?? '尚未建立'}\n\n${controllerResult}`;
+    const changed = job.remoteDispatchReconciled && status !== 'uncertain'
+      ? this.registry.acceptReconciledResult(taskId, terminal, report, result)
+      : this.registry.acceptObservedResult(taskId, terminal, report, result);
     await this.count(job.origin.conversationId);
     if (changed) await this.notify(taskId);
   }
@@ -1452,17 +1510,7 @@ export class ControllerRuntime {
         } catch (error) { this.error(error); return false; }
       }
       if (!worker.blocked) return true;
-      const uncertain = this.store.jobs(workerId).filter(job => job.status === 'uncertain');
-      if (!uncertain.length) return false;
-      for (const job of uncertain.filter(job => job.processStopped !== true)) {
-        // After restart, require a receipt for this exact dispatch; absence is never exit proof.
-        try {
-          if (await this.adapter(worker).confirmStopped?.(workerId, job.id) !== true) return false;
-          this.store.setJob(job.id, job.status, { processStopped: true });
-        } catch (error) { this.error(error); return false; }
-      }
-      this.unconfirmedStops.delete(workerId);
-      return true;
+      return this.confirmUncertainWorkerStopped(worker);
     }
     active.cancelReason = reason; active.abort.abort(reason);
     // interrupt may finish before run's finally; wait for both before claiming the process is stopped.
@@ -1473,6 +1521,31 @@ export class ControllerRuntime {
     if (!this.active.has(workerId) && !this.unconfirmedStops.has(workerId)) this.recordConfirmedStop(workerId);
     return !this.active.has(workerId) && !this.unconfirmedStops.has(workerId);
   }
+  private async confirmUncertainWorkerStopped(worker: ControllerWorker): Promise<boolean> {
+    const jobs = this.store.jobs(worker.id).filter(job => job.status === 'uncertain');
+    if (!jobs.length) return false;
+    for (const job of jobs.filter(job => job.processStopped !== true)) {
+      try {
+        if (await this.adapter(worker).confirmStopped?.(worker.id, job.id) !== true
+          && !await this.localExitAfterReboot(worker, job)) return false;
+        const current = this.store.getJob(job.id);
+        if (current?.status !== 'uncertain') return false;
+        if (current.processStopped !== true) this.store.setJob(job.id, current.status, { processStopped: true });
+      } catch (error) { this.error(error); return false; }
+    }
+    this.unconfirmedStops.delete(worker.id);
+    return true;
+  }
+
+  private async localExitAfterReboot(worker: ControllerWorker, job: ControllerJob): Promise<boolean> {
+    if (worker.target && (worker.target.transport !== 'local' || worker.target.expectedHostname)) return false;
+    const started = Date.parse(job.startedAt ?? job.createdAt), recorded = Date.parse(job.updatedAt);
+    if (!Number.isFinite(started) || !Number.isFinite(recorded) || started > recorded) return false;
+    const boot = await (this.callbacks.windowsBootTime ?? windowsBootTime)();
+    // An absent PID alone cannot prove that an unknown dispatch ended.
+    return boot != null && recorded < boot && this.localExitConfirmed(job);
+  }
+
   private recordConfirmedStop(workerId: string): void {
     const jobs = this.store.jobs(workerId);
     const latest = jobs.findLast(job => job.processStopped === false || job.status === 'uncertain') ?? jobs.at(-1);
@@ -1526,13 +1599,58 @@ export class ControllerRuntime {
     const workers = this.detachJobs(conversationId);
     await this.terminateWorkers(workers, '用户停止了父会话');
   }
+  private remoteResultPending(worker: ControllerWorker, job: ControllerJob): boolean {
+    return worker.target?.transport === 'ssh' && !worker.archivedAt && !worker.supersededBy && worker.ownership !== 'user'
+      && !worker.handoffPending && worker.adoption?.status !== 'pending'
+      && this.config.allowedUserIds.includes(job.origin.userId) && job.status === 'uncertain'
+      && job.origin.purpose !== 'workspace-context' && job.origin.purpose !== 'housekeeper'
+      && !job.cancelReason && !job.remoteDispatchReconciled;
+  }
+
+  private async reconcileRemoteResult(worker: ControllerWorker, job: ControllerJob, adapter: AgentAdapter): Promise<void> {
+    if (this.remoteResultChecks.has(job.id)) return;
+    this.remoteResultChecks.add(job.id);
+    try {
+      const receipt = await adapter.observeStoppedDispatch!(worker.id, job.id);
+      const current = this.store.getJob(job.id), owner = this.store.getWorker(worker.id);
+      if (this.closed || this.stopping || !current || !owner || this.active.has(owner.id) || !this.remoteResultPending(owner, current)) return;
+      if (!receipt) {
+        if (current.processStopped !== true) await this.notifyRetirementBlocked(owner, current);
+        return;
+      }
+      if (receipt.status === 'uncertain') {
+        this.store.setJob(job.id, 'uncertain', { remoteDispatchReconciled: true, processStopped: true });
+        return;
+      }
+      const recovered: ControllerJob = { ...current, remoteDispatchReconciled: true };
+      if (receipt.status === 'completed') {
+        this.nativeId(owner, receipt.result.nativeId);
+        recovered.nativeResult = receipt.result;
+        recovered.stopEvidence = receipt.result.stopEvidence;
+        recovered.cleanupError = receipt.result.cleanupError;
+      }
+      await this.finish(owner, recovered, receipt.status, receipt.status === 'completed' ? receipt.result.text : receipt.message);
+    } finally { this.remoteResultChecks.delete(job.id); }
+  }
+
   private async confirmUncertainStops(): Promise<void> {
-    const workers = [...this.unconfirmedStops].map(id => this.store.getWorker(id)).filter((worker): worker is ControllerWorker => !!worker).slice(0, 4);
+    const ids = new Set([...this.unconfirmedStops].slice(0, 4));
+    for (const id of this.pendingRemoteResults) { if (!ids.has(id)) { ids.add(id); break; } }
+    const workers = [...ids].map(id => this.store.getWorker(id)).filter((worker): worker is ControllerWorker => !!worker);
     for (const worker of workers) {
       if (this.closed || this.stopping) return;
-      for (const job of this.store.jobs(worker!.id).filter(job => job.status === 'uncertain' && job.processStopped !== true || ['completed', 'failed'].includes(job.status) && !!job.nativeResult && job.processStopped === false)) {
+      let observeRemote = false;
+      for (const job of this.store.jobs(worker.id).filter(job => this.remoteResultPending(worker, job)
+        || job.status === 'uncertain' && job.processStopped !== true || ['completed', 'failed'].includes(job.status) && !!job.nativeResult && job.processStopped === false)) {
         try {
-          if (await this.adapter(worker!).confirmStopped?.(worker!.id, job.id) !== true
+          const adapter = this.adapter(worker);
+          if (this.remoteResultPending(worker, job) && adapter.observeStoppedDispatch) {
+            observeRemote = true;
+            if (!this.active.has(worker.id)) await this.reconcileRemoteResult(worker, job, adapter);
+            continue;
+          }
+          if (job.status === 'uncertain' && job.processStopped === true) continue;
+          if (await adapter.confirmStopped?.(worker.id, job.id, failure => this.recordRetirementFailure(job.id, failure)) !== true
             && !(worker!.target?.transport !== 'ssh' && ['completed', 'failed'].includes(job.status) && !!job.nativeResult && this.localExitConfirmed(job))) {
             await this.notifyRetirementBlocked(worker, job); continue;
           }
@@ -1547,8 +1665,20 @@ export class ControllerRuntime {
         this.unconfirmedStops.delete(worker!.id); this.kick(worker!.id); await this.workCountsChanged(); this.callbacks.onExecutionSettled?.();
       }
       // Rotate unresolved guards so a persistently unreachable machine cannot starve later ones.
-      if (this.unconfirmedStops.has(worker!.id)) { this.unconfirmedStops.delete(worker!.id); this.unconfirmedStops.add(worker!.id); }
+      if (this.unconfirmedStops.delete(worker.id)) this.unconfirmedStops.add(worker.id);
+      this.pendingRemoteResults.delete(worker.id);
+      const current = this.store.getWorker(worker.id);
+      if (current && observeRemote && this.store.jobs(worker.id).some(job => this.remoteResultPending(current, job)))
+        this.pendingRemoteResults.add(worker.id);
     }
+  }
+  private recordRetirementFailure(jobId: string, failure: AgentRetirementFailure): void {
+    if (this.closed) return;
+    try {
+      const job = this.store.getJob(jobId);
+      if (job && job.processStopped !== true && job.cleanupError !== failure.cleanupError)
+        this.store.setJob(job.id, job.status, failure);
+    } catch (error) { this.error(error); }
   }
   private async notifyRetirementBlocked(worker: ControllerWorker, job: ControllerJob): Promise<void> {
     if (!job.nativeResult || !['completed', 'failed'].includes(job.status) || job.processStopped !== false
@@ -1560,9 +1690,10 @@ export class ControllerRuntime {
     if (this.registry.getTask(id)) return;
     const context = this.registry.createContext({ ...job.origin, purpose: 'host-event' });
     try {
-      this.registry.register(JSON.parse(readFileSync(context.contextPath, 'utf8')) as TaskContextFile, '助手 CLI 收尾受阻', id);
-      const changed = this.registry.acceptObservedResult(id, 'failed',
-        `workerId: ${worker.id}\njobId: ${job.id}\n原生报告已保存，但 CLI 退出仍未确认，后续续聊尚未执行。未重做已完成操作；同一原生会话的并发锁仍保留。`);
+      this.registry.register(JSON.parse(readFileSync(context.contextPath, 'utf8')) as TaskContextFile, '该助手的续工仍在等待 CLI 退出', id);
+      const detail = this.store.getJob(job.id)?.cleanupError;
+      const changed = this.registry.acceptObservedResult(id, 'completed',
+        `workerId: ${worker.id}\njobId: ${job.id}\n状态通知：上一轮结果已保存。这一助手的续工已排队，等待同一会话的旧 CLI 退出。${detail ? '\n收尾诊断：' + listText(detail, 400) : ''}`);
       if (changed) await this.notify(id);
     } finally { this.registry.closeContext(context.contextId); }
   }

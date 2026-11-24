@@ -1,11 +1,11 @@
-import type { AgentAdapter, AgentModelInfo, AgentName, AgentTurn, Conversation, EffortCapability, EffortConfiguration, EffortMetadata } from './types.js';
+import type { WorkerAdapter, AgentModelInfo, WorkerAgentName, WorkerTurn, AgentTurn, Conversation, EffortCapability, EffortConfiguration, EffortMetadata } from './types.js';
 
-export function selectedEffort(turn: AgentTurn): string | null {
+export function selectedEffort(turn: WorkerTurn): string | null {
   return turn.effort ?? turn.conversation.effort ?? null;
 }
 
 /** A malformed or absent capability is unknown, never a guessed level. */
-export function normalizeEffortCapability(agent: AgentName, levels: unknown, evidence: {
+export function normalizeEffortCapability(agent: WorkerAgentName, levels: unknown, evidence: {
   source: string; modelId: string | null; resolvedModel?: string; cliVersion?: string;
 }, explicitlyUnsupported = false): EffortCapability {
   if (explicitlyUnsupported) return { ...evidence, status: 'unsupported', levels: [] };
@@ -17,7 +17,7 @@ export function normalizeEffortCapability(agent: AgentName, levels: unknown, evi
     : { ...evidence, status: 'unsupported', levels: [] };
 }
 
-export function modelEffortCapability(info: AgentModelInfo, target: Conversation): EffortCapability {
+export function modelEffortCapability(info: AgentModelInfo, target: Conversation<WorkerAgentName | 'external'>): EffortCapability {
   if (target.agent === 'external') throw new Error('外部主控不支持 CLI 模型与 effort 能力查询。');
   const id = target.model ?? info.defaultModel;
   const model = id == null ? undefined : info.models.find(model => model.id === id)
@@ -31,7 +31,7 @@ export function modelEffortCapability(info: AgentModelInfo, target: Conversation
     evidence, capability?.status === 'unsupported');
 }
 
-export function modelEfforts(info: AgentModelInfo, target: Conversation): string[] | null {
+export function modelEfforts(info: AgentModelInfo, target: Conversation<WorkerAgentName | 'external'>): string[] | null {
   const capability = modelEffortCapability(info, target);
   return capability.status === 'unknown' ? null : capability.levels;
 }
@@ -47,9 +47,10 @@ ${capability.resolvedModel ? `别名解析：${capability.resolvedModel}；` : '
 export const agentEffortProtocol = {
   codex: { levels: null, parameter: 'model_reasoning_effort / turn/start.effort' },
   claude: { levels: ['low', 'medium', 'high', 'xhigh', 'max'], parameter: '--effort' },
-} satisfies Record<AgentName, { levels: readonly string[] | null; parameter: string }>;
+  dsh: { levels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], parameter: 'agent-default-model.reasoningEffort' },
+} satisfies Record<WorkerAgentName, { levels: readonly string[] | null; parameter: string }>;
 
-export function validateAgentEffort(agent: AgentName, effort: string): void {
+export function validateAgentEffort(agent: WorkerAgentName, effort: string): void {
   const protocol = agentEffortProtocol[agent];
   // 当前 Codex app-server 的 ReasoningEffort 是字符串，不是固定档位枚举。
   if (!isEffortLevel(effort) || protocol.levels && !protocol.levels.includes(effort)) {
@@ -57,7 +58,7 @@ export function validateAgentEffort(agent: AgentName, effort: string): void {
   }
 }
 
-export async function validateEffort(_adapter: AgentAdapter, target: Conversation, effort: string): Promise<EffortCapability> {
+export async function validateEffort(_adapter: WorkerAdapter, target: Conversation<WorkerAgentName | 'external'>, effort: string): Promise<EffortCapability> {
   if (target.agent === 'external') throw new Error('外部主控不支持 CLI effort 设置。');
   validateAgentEffort(target.agent, effort);
   // 接受参数不构成目标模型或网关已支持的证据，也不发起模型目录查询。
@@ -65,7 +66,7 @@ export async function validateEffort(_adapter: AgentAdapter, target: Conversatio
 }
 
 /** Explicit default is resolved per launch, never persisted as a model ID. */
-export async function resolveDefaultModel(adapter: AgentAdapter, turn: AgentTurn): Promise<AgentTurn> {
+export async function resolveDefaultModel<T extends WorkerAgentName | 'external'>(adapter: WorkerAdapter, turn: AgentTurn<T>): Promise<AgentTurn<T>> {
   if (turn.conversation.agent === 'external') {
     if (turn.conversation.modelPolicy === 'cli-default') throw new Error('外部主控不能使用 CLI 默认模型策略。');
     return turn;
@@ -103,7 +104,7 @@ export function formatEffortEvidence(metadata: Partial<EffortMetadata>): string 
   return 'CLI 默认 · 未回报';
 }
 /** A fresh reporter belongs to one submitted turn. It never inherits a previous actual value. */
-export function createEffortReporter(turn: AgentTurn, agent: AgentName, initial: Partial<EffortMetadata> = {}): (patch?: Partial<EffortMetadata>) => EffortMetadata {
+export function createEffortReporter(turn: WorkerTurn, agent: WorkerAgentName, initial: Partial<EffortMetadata> = {}): (patch?: Partial<EffortMetadata>) => EffortMetadata {
   let state: EffortMetadata = { requested: selectedEffort(turn), configuration: null,
     capability: normalizeEffortCapability(agent, undefined, { source: `${agent}-native`, modelId: turn.conversation.model ?? null }), actual: null, ...initial };
   let first = true;

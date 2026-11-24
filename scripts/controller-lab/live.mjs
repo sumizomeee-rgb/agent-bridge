@@ -90,8 +90,7 @@ export async function runLive({ root, runDir, configPath, agent, evidence, save 
       Object.assign(env, settings.env ?? {}, sourceEnv, { CLAUDE_CONFIG_DIR: join(userHome, '.claude'), CODEX_HOME: join(userHome, '.codex'), BRIDGE_TASK_CONTEXT: undefined });
     }
     const command = source.commands[agent];
-    const Adapter = agent === 'codex' ? CodexAdapter : ClaudeAdapter;
-    metadata = new Adapter(command, env);
+    metadata = agent === 'codex' ? CodexAdapter.managed(env) : new ClaudeAdapter(command, env);
     await checkpoints('model/effort preflight (no fallback)', async () => {
       const info = await metadata.getModelInfo(cwd); const selected = info.models.find(item => item.id === model);
       receipt.selection = selected ?? null;
@@ -112,7 +111,7 @@ export async function runLive({ root, runDir, configPath, agent, evidence, save 
       };
       return transport;
     };
-    execution = new Adapter(command, env, workerTransport);
+    execution = agent === 'codex' ? CodexAdapter.managed(env, workerTransport) : new ClaudeAdapter(command, env, workerTransport);
     const worker = { getModelInfo: (...args) => execution.getModelInfo(...args), interrupt: (...args) => execution.interrupt(...args), close: () => execution.close(),
       run: async turn => {
         assert.equal(turn.conversation.model, model, 'Worker model must be the authorized selection');
@@ -135,7 +134,7 @@ export async function runLive({ root, runDir, configPath, agent, evidence, save 
       instance++;
       runtime = new ControllerRuntime(config, { [agent]: worker, [other]: deny }, registry, { onCompletion: () => manager.completionAvailable(), pollIntervalMs: 100,
         onError: error => { receipt.runtimeErrors ??= []; receipt.runtimeErrors.push(String(error.message).slice(0, 200)); save(); } });
-      native = new NativeControllerAdapter(command, env, { agent, dataDir: config.dataDir, contextWorkspace: config.contextWorkspace ?? config.workspace, userHome, metadataAdapter: execution,
+      native = new NativeControllerAdapter(command, env, { agent, managedCodexRuntime: agent === 'codex', dataDir: config.dataDir, contextWorkspace: config.contextWorkspace ?? config.workspace, userHome, metadataAdapter: execution,
         invokeTool: async (turn, name, args, callId) => {
           receipt.tools.push({ name, at: new Date().toISOString() }); save();
           if (!['bridge_start_worker', 'bridge_list_workers'].includes(name)) throw new Error('Lab tool not authorized: ' + name);

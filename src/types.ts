@@ -2,14 +2,18 @@ import type { FeedbackBatch, FeedbackRead } from './controller-feedback.js';
 import type { DispatchFailureBatch } from './dispatch-failures.js';
 
 export type AgentName = 'codex' | 'claude';
+export const workerAgents = ['codex', 'claude', 'dsh'] as const;
+export type WorkerAgentName = typeof workerAgents[number];
+export const workerImageInput = { codex: true, claude: true, dsh: false } satisfies Record<WorkerAgentName, boolean>;
+export function isWorkerAgent(value: unknown): value is WorkerAgentName { return workerAgents.some(agent => agent === value); }
 export type ControllerAgentName = AgentName | 'external';
 export type ControllerBackend = { kind: 'native'; agent: AgentName } | { kind: 'external'; endpointId: string };
 export type SessionVisibility = 'hidden' | 'visible';
 export type BridgePlatform = 'discord' | 'feishu';
-export interface Conversation {
+export interface Conversation<T extends WorkerAgentName | 'external' = ControllerAgentName> {
   id: string;
   userId: string;
-  agent: ControllerAgentName;
+  agent: T;
   /** Opaque real backend session identity; native CLI IDs or externally registered session IDs. */
   nativeId: string | null;
   /** Explicit per-conversation selection; null leaves the CLI default unchanged. */
@@ -135,9 +139,9 @@ export interface PrivateInputMessage {
 }
 export interface PrivateInputBatch { version: number; messages: PrivateInputMessage[] }
 export interface PrivateInputCheckResult { refreshRequired: boolean; input?: PrivateInputBatch }
-export interface AgentTurn {
+export interface AgentTurn<T extends WorkerAgentName | 'external' = ControllerAgentName> {
   deliveryRequirement?: 'private' | 'group' | 'none';
-  conversation: Conversation;
+  conversation: Conversation<T>;
   /** The real source of this input, never the last contacted destination. */
   source?: { messageId: string; userId: string; channelId: string; original?: ChatInputSource };
   text: string;
@@ -162,6 +166,7 @@ export interface AgentTurn {
   onProgress: (text: string) => void;
   /** Native lifecycle metadata only, without arguments, command text or output. */
   onActivity?: (activity: AgentActivity) => void;
+  onRetirementFailure?: (failure: import('./agents/process.js').AgentRetirementFailure) => void;
   onNativeId?: (nativeId: string) => void;
   /** Only this explicit channel may publish coordinating-agent output. */
   onPublicMessage?: (text: string, attachmentPaths?: string[], messageKey?: string, targetId?: string, finish?: boolean) => Promise<void>;
@@ -203,8 +208,15 @@ export interface AgentResult {
   stopEvidence?: import('./agents/process.js').AgentStopEvidence;
   cleanupError?: string;
 }
-export interface AgentAdapter {
-  run(turn: AgentTurn): Promise<AgentResult>;
+export type StoppedDispatch =
+  | { status: 'completed'; result: AgentResult }
+  | { status: 'failed' | 'cancelled'; message: string }
+  | { status: 'uncertain' };
+
+export type WorkerTurn = AgentTurn<WorkerAgentName | 'external'>;
+
+export interface AgentAdapter<T extends WorkerAgentName | 'external' = ControllerAgentName> {
+  run(turn: AgentTurn<T>): Promise<AgentResult>;
   /** External durable waiting is not an active local operation. */
   isWaiting?(conversationId: string): boolean;
   suspend?(conversationId: string): Promise<void>;
@@ -212,13 +224,17 @@ export interface AgentAdapter {
   steer?(conversationId: string, supplement: AgentSupplement): Promise<SteerResult>;
   interrupt(conversationId: string, dispatchId?: string): Promise<void>;
   /** Read-only reconciliation; true only after target-native exit was confirmed. */
-  confirmStopped?(conversationId: string, dispatchId?: string): Promise<boolean>;
+  confirmStopped?(conversationId: string, dispatchId?: string, onFailure?: AgentTurn['onRetirementFailure']): Promise<boolean>;
+  /** Recover a target-owned terminal receipt for an already submitted dispatch. */
+  observeStoppedDispatch?(conversationId: string, dispatchId: string): Promise<StoppedDispatch | null>;
   close(): Promise<void>;
   /** Metadata only: never sends a user prompt or starts a generated turn. */
   getModelInfo?(cwd: string, context?: Pick<Conversation, 'id' | 'nativeId'> & Partial<Pick<Conversation, 'preset'>>): Promise<AgentModelInfo>;
   /** Persist the target-owned preset snapshot before scheduling or starting work. */
   preparePreset?(workerId: string, nativeId: string | null): Promise<void>;
 }
+export type WorkerAdapter = AgentAdapter<WorkerAgentName | 'external'>;
+
 export interface BridgeMessage {
   /** Actual platform sender and region, separate from the owner's internal authorization route. */
   source?: ChatInputSource;

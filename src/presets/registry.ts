@@ -1,6 +1,7 @@
 import { readFile, lstat } from 'node:fs/promises';
 import { workspaceFile } from '../workspace-layout.js';
 import { isObject } from '../agents/process.js';
+import { isWorkerAgent } from '../types.js';
 import { isModelId } from '../config.js';
 import type { DispatchPreset, PresetFilter } from './types.js';
 
@@ -20,7 +21,7 @@ export function parsePresetRegistry(raw: unknown): DispatchPreset[] {
     if (!isObject(item)) throw new Error('预设条目无效。');
     const id = presetId(item.id), targetId = presetId(item.targetId), profileId = presetId(item.profileId);
     if (ids.has(id)) throw new Error('预设 ID 重复。'); ids.add(id);
-    if (!['codex', 'claude'].includes(String(item.agent)) || typeof item.model !== 'string' || !isModelId(item.model)
+    if (!isWorkerAgent(item.agent) || typeof item.model !== 'string' || !isModelId(item.model)
       || !Number.isSafeInteger(item.revision) || Number(item.revision) < 1 || typeof item.enabled !== 'boolean') throw new Error('预设引擎、模型或版本无效。');
     if (!Array.isArray(item.aliases) || !item.aliases.length || item.aliases.length > 20) throw new Error('预设需要口语别名。');
     const names = item.aliases.map(value => {

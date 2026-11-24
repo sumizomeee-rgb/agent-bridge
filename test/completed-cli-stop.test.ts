@@ -3,7 +3,8 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { JsonLineProcess, retireCompletedTurn } from '../src/agents/process.js';
+import { JsonLineProcess, retireCompletedTurn, type AgentRetirementFailure } from '../src/agents/process.js';
+import { codexSessionLaunch } from '../src/agents/native-session.js';
 import { ownTemporaryDirectory } from './temp-directory.js';
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -13,10 +14,15 @@ async function until(check: () => boolean, ms = 12000) {
   while (!check()) { assert(Date.now() < end, 'owned process did not settle'); await pause(20); }
 }
 
-for (const mode of ['leaf', 'auxiliary', 'business']) test(`completed CLI retirement: ${mode}`, { skip: process.platform !== 'win32' }, async t => {
+const cases = [
+  ['legacy-launcher', 'leaf'], ['legacy-launcher', 'auxiliary'], ['legacy-launcher', 'business'],
+  ['managed-codex', 'leaf'], ['managed-codex', 'auxiliary'], ['managed-codex', 'business'], ['claude', 'leaf'],
+];
+for (const [launch, mode] of cases) test(`completed CLI retirement: ${launch}/${mode}`, { skip: process.platform !== 'win32' }, async t => {
   const background = mode === 'business', auxiliary = mode === 'auxiliary';
   const root = ownTemporaryDirectory(mkdtempSync(join(tmpdir(), 'bridge-completed-cli-')), 'bridge-completed-cli-');
-  mkdirSync(join(root, 'bin')); copyFileSync(process.execPath, join(root, 'codex.exe'));
+  const executable = join(root, launch === 'managed-codex' ? 'codex-app-server.exe' : launch === 'claude' ? 'claude.exe' : 'codex.exe');
+  mkdirSync(join(root, 'bin')); copyFileSync(process.execPath, executable);
   if (background) writeFileSync(join(root, 'with-preview'), '1');
   if (auxiliary) {
     copyFileSync(process.execPath, join(root, 'codex-code-mode-host.exe'));
@@ -35,7 +41,11 @@ process.stdin.resume();setInterval(()=>{if(fs.existsSync('allow-exit'))process.e
 let n=0;process.stdout.on('error',()=>{fs.writeFileSync('broken','1');process.exit(2)});
 setInterval(()=>{if(fs.existsSync('stop-preview'))process.exit(0);fs.writeFileSync('heartbeat',String(++n));process.stdout.write('{}\\n')},50);
 setTimeout(()=>process.exit(1),30000).unref();`);
-  const transport = new JsonLineProcess({ command: process.execPath, args: [join(root, 'bin', 'codex.js')] }, [], root, {});
+  const launchSpec = launch === 'managed-codex'
+    ? codexSessionLaunch([join(root, 'native.cjs')], { BRIDGE_CODEX_APP_SERVER: executable })
+    : launch === 'claude' ? { command: { command: executable, args: [] }, args: ['native.cjs'] }
+      : { command: { command: process.execPath, args: [join(root, 'bin', 'codex.js')] }, args: [] };
+  const transport = new JsonLineProcess(launchSpec.command, launchSpec.args, root, {});
   let native = 0, preview = 0;
   try {
     await until(() => existsSync(join(root, 'native.pid')) && (!background || existsSync(join(root, 'preview.pid'))) && (!auxiliary || existsSync(join(root, 'auxiliary.pid'))));
@@ -47,7 +57,11 @@ setTimeout(()=>process.exit(1),30000).unref();`);
       assert(alive(preview), 'preview must be alive before retirement');
       await assert.rejects(transport.retireCompleted(), /退出待核对/);
       const report = { nativeId: 'fixture', text: 'saved', processStopped: false }; let released = 0;
-      retireCompletedTurn(transport, report, () => { released++; });
+      let failure: AgentRetirementFailure | undefined;
+      retireCompletedTurn(transport, report, () => { released++; }, value => { failure = value; });
+      await until(() => !!failure);
+      assert.match(failure!.cleanupError, /CLI still owns child processes/);
+      assert.equal(failure!.stopEvidence?.completion, 'unconfirmed');
       assert.equal(transport.confirmStopped(), false); assert(alive(native)); assert(alive(preview));
       const heartbeat = readFileSync(join(root, 'heartbeat'), 'utf8'); await pause(200);
       assert.notEqual(readFileSync(join(root, 'heartbeat'), 'utf8'), heartbeat);

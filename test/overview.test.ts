@@ -62,6 +62,15 @@ test('助手条目用实际短模型和中文强度，运行助手人数与排�
   assert.match(text, /workerId：worker-1/); assert.match(text, /原生会话 ID：native-1/);
 });
 
+test('没有模型回报的助手省略模型栏', () => {
+  const dsh = worker({ agent: 'dsh', model: null, effort: null, presetId: 'workstation-dsh-kuro-gemini4carbon', presetLabel: '工位 DSH gemini4carbon' });
+  for (const details of [false, true]) {
+    const text = renderWorkerDetails([dsh], 'current', now, details);
+    assert.match(text, /预设·工位 DSH gemini4carbon · 工位 · DSH · CLI 默认/);
+    assert.doesNotMatch(text, /模型未知/);
+  }
+});
+
 test('空列表、未知回报、完成、空闲及阻塞状态均可读，历史记录不计为运行', () => {
   const text = formatWorkerOverview([
     worker({ startedAt: null, model: null, effort: null }),
@@ -73,7 +82,7 @@ test('空列表、未知回报、完成、空闲及阻塞状态均可读，历�
     worker({ workerId: 'failed', status: 'failed', running: false, queued: 0, lastResultPreview: '真实执行失败', endedAt: '2026-10-13T07:59:00Z' }),
   ], 'current', now);
   assert.match(text, /运行1个 · 等待2轮 · 待核对1个/);
-  assert.match(text, /模型未知 · CLI 默认 · 未回报/);
+  assert.match(text, /Codex · CLI 默认 · 未回报/);
   assert.match(text, /本轮耗时：开始时间未记录/);
   assert.match(text, /阻塞：已阻塞/); assert.match(text, /状态说明：进程退出未确认/);
   assert.match(text, /未确认补充回执：2条/);

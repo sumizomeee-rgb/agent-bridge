@@ -37,8 +37,8 @@ function setup(t:TestContext,agent:AgentName,withDelivery=true,externalBackend=f
   const report={version:1 as const,workspace,checkedAt:'2026-11-14',stale:false,scope:'static-prerequisites' as const,items:[],total:0,omitted:0};
   let executorMessagesCreated=0;const isolatedUserHome=join(root,'isolated-user-home');
   const dependencies:ControllerCoreDependencies={createExecutorMessages:()=>{executorMessagesCreated++;return new ExecutorMessages(projectRoot,isolatedUserHome);},createExecutionAdapters:()=>execution,createControllerAdapters:()=>controllers,createExternalAdapter:(selected,invoke)=>externalBackend?new ExternalControllerAdapter(selected,invoke):external,
-    createTargetCatalog:()=>({async listTargets(){return [];},async resolveTarget(_workspace,id,selected,cwd){return {id,agent:selected,label:id,transport:'local',cwd:cwd ?? workspace,agentCommand:config.commands[selected]};},
-      adapterFor:binding=>execution[binding.agent],async handoff(){throw new Error('unused');},async computerOverview(){return [];},async close(){}}),
+    createTargetCatalog:()=>({async listTargets(){return [];},async resolveTarget(_workspace,id,selected,cwd){if(selected==="dsh")throw new Error("DSH is not registered");return {id,agent:selected,label:id,transport:'local',cwd:cwd ?? workspace,agentCommand:config.commands[selected]};},
+      adapterFor:binding=>{if(binding.agent==="dsh")throw new Error("DSH is not registered");return execution[binding.agent];},async handoff(){throw new Error('unused');},async computerOverview(){return [];},async close(){}}),
     createHealth:()=>({async refresh(){return report;},async query(){return report;},startupSummary:()=>''})};
   const core=new ControllerCore(config,hooks,withDelivery?{async sendText(_channel,text){sent.push(text);}}:undefined,dependencies);
   t.after(async()=>{await core.close();rmSync(root,{recursive:true,force:true});});

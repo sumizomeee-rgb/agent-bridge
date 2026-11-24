@@ -4,7 +4,33 @@ import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { DrainStop } from '../src/shutdown.js';
+import { closeResources, DrainStop, fatalExitCode } from '../src/shutdown.js';
+
+test('an earlier resource close failure still runs the controller shutdown step', async () => {
+  const closed: string[] = [];
+  await assert.rejects(closeResources([
+    { name: 'transport', close() { throw new Error('connection reset'); } },
+    { name: 'controller', close() { closed.push('controller'); } },
+  ]), /transport: connection reset/);
+  assert.deepEqual(closed, ['controller']);
+});
+
+test('the host exit reaches its supervisor despite a lingering event loop handle', () => {
+  const moduleUrl = new URL('../src/shutdown.js', import.meta.url).href;
+  const script = 'const {exitHost}=await import(' + JSON.stringify(moduleUrl) + '); setInterval(()=>{},1000); exitHost(76); exitHost(0);';
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { timeout: 5000, windowsHide: true });
+  assert.equal(child.error, undefined);
+  assert.equal(child.status, 76);
+});
+
+test('fatal exit allows supervisor retry only after shutdown is confirmed', async () => {
+  const failures: unknown[] = [];
+  const reportFailure = (error: unknown) => failures.push(error);
+  assert.equal(await fatalExitCode(async () => {}, reportFailure), 1);
+  const failure = new Error('child exit could not be confirmed');
+  assert.equal(await fatalExitCode(async () => { throw failure; }, reportFailure), 76);
+  assert.deepEqual(failures, [failure]);
+});
 
 test('maintenance pauses new work, waits for live summaries, and shuts down exactly once', async () => {
   let busy = true, drains = 0, shutdowns = 0, finish!: () => void;

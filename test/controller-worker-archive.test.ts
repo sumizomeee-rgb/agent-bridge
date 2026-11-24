@@ -12,7 +12,7 @@ import type { AgentAdapter, AgentTurn, BridgeConfig } from '../src/types.js';
 import type { ExecutionTargetBinding } from '../src/remote/types.js';
 import { ownTemporaryDirectory } from './temp-directory.js';
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, bootTime: number | null = null, jobFields: Partial<ControllerJob> = {}) {
   const dir = ownTemporaryDirectory(mkdtempSync(join(tmpdir(), 'bridge-worker-archive-')), 'bridge-worker-archive-');
   const registry = new TaskRegistry(dir), confirmations: Array<{ workerId: string; dispatchId?: string }> = [], proof = new Map<string, boolean>();
   let runs = 0, interrupts = 0;
@@ -32,15 +32,21 @@ function fixture(t: TestContext) {
     signal: new AbortController().signal, onProgress: () => {} };
   const target: ExecutionTargetBinding = { id: 'remote', label: 'Remote', transport: 'ssh', agent: 'codex', agentCommand: command, cwd: dir };
   const runtime = new ControllerRuntime(config, { codex: adapter, claude: adapter }, registry, { pollIntervalMs: 60_000,
+    windowsBootTime: async () => bootTime,
     targetCatalog: { async listTargets() { return []; }, async resolveTarget() { return target; }, adapterFor() { return adapter; }, async handoff() { throw new Error('no handoff'); } } });
   const worker: ControllerWorker = { id: randomUUID(), origin, agent: 'codex', model: null, actualModel: null, effort: null,
     cwd: dir, title: 'old uncertain worker', nativeId: 'child-native', imagePaths: [], target, wakeAllowed: true, blocked: true, createdAt: 'now', updatedAt: 'now' };
   const report = { nativeId: worker.nativeId!, text: 'Report saved; business acceptance still incomplete.' };
   const job: ControllerJob = { id: randomUUID(), workerId: worker.id, origin, prompt: 'old task', imagePaths: [], status: 'uncertain',
-    taskId: null, result: 'Exit not confirmed', cancelReason: null, nativeResult: report, createdAt: 'now', updatedAt: 'now' };
+    taskId: null, result: 'Exit not confirmed', cancelReason: null, nativeResult: report, createdAt: 'now', updatedAt: 'now', ...jobFields };
   runtime.store.addWorker(worker); runtime.store.addJob(job);
   t.after(async () => { await runtime.close(); registry.close(); });
-  return { dir, runtime, turn, worker, job, report, proof, confirmations, get runs() { return runs; }, get interrupts() { return interrupts; } };
+  function otherTurn(userId = origin.userId): AgentTurn {
+    const other = { ...origin, userId, conversationId: randomUUID() };
+    const otherContext = registry.createContext(other);
+    return { ...turn, conversation: { ...turn.conversation, id: other.conversationId, userId }, taskContextPath: otherContext.contextPath };
+  }
+  return { dir, runtime, turn, otherTurn, worker, job, report, proof, confirmations, get runs() { return runs; }, get interrupts() { return interrupts; } };
 }
 
 test('explicit cancellation archives a legacy uncertain worker only after read-only stop proof; report and resume lock survive restart', async t => {
@@ -61,6 +67,46 @@ test('explicit cancellation archives a legacy uncertain worker only after read-o
   try { assert.deepEqual(reopened.getWorker(worker.id), worker); assert.deepEqual(reopened.getJob(job.id)!.nativeResult, f.report); }
   finally { reopened.close(); }
 });
+
+test('private chat can list and archive only the same owner’s blocked historical workers', async t => {
+  const f = fixture(t), current = f.otherTurn(), outsider = f.otherTurn('different-user');
+  f.runtime.store.setJob(f.job.id, 'uncertain', { processStopped: true });
+  const list = async (turn: AgentTurn) => await f.runtime.invoke(turn, 'bridge_list_workers', { view: 'abnormal' }) as { workers: Array<{ workerId: string }> };
+  const cancel = (turn: AgentTurn) => f.runtime.invoke(turn, 'bridge_cancel_worker', { workerId: f.worker.id });
+  assert.deepEqual((await list(current)).workers.map(worker => worker.workerId), [f.worker.id]);
+  assert.deepEqual((await list(outsider)).workers, []);
+  await assert.rejects(cancel(outsider), /不属于当前用户/);
+  await assert.rejects(list({ ...current, groupContext: {} as NonNullable<AgentTurn['groupContext']> }), /仅支持私聊/);
+  await assert.rejects(cancel({ ...current, groupContext: {} as NonNullable<AgentTurn['groupContext']> }), /不属于当前用户/);
+  const queued = { ...f.job, id: randomUUID(), status: 'queued' as const };
+  f.runtime.store.addJob(queued);
+  await assert.rejects(cancel(current), /不符合旧会话/);
+  assert.equal(f.runtime.store.getJob(queued.id)?.status, 'queued');
+  f.runtime.store.setJob(queued.id, 'cancelled');
+  const receipt = await cancel(current) as { stopped: boolean; archivedAt?: string };
+  assert.equal(receipt.stopped, true); assert.ok(receipt.archivedAt);
+  assert.deepEqual((await list(current)).workers, []);
+  assert.equal(f.runtime.store.getJob(f.job.id)?.status, 'uncertain');
+  assert.equal(f.interrupts, 0);
+});
+
+for (const scenario of ['local-before-reboot', 'local-after-reboot', 'pid-still-present', 'remote'] as const) {
+  test(`reboot evidence is only valid for an absent local PID from before the reboot: ${scenario}`, async t => {
+    const boot = Date.parse('2026-11-20T13:32:32Z');
+    const recorded = new Date(boot + (scenario === 'local-after-reboot' ? 60_000 : -60_000)).toISOString();
+    const f = fixture(t, boot, { createdAt: recorded, updatedAt: recorded, processStopped: false,
+      stopEvidence: { pid: scenario === 'pid-still-present' ? process.pid : 2147483647, graceful: false, exitObserved: false,
+        exitCode: null, signalCode: null, closeObserved: false, taskkillAttempted: false, taskkillExitCode: null,
+        durationMs: 5, phaseMs: {}, completion: 'unconfirmed' } });
+    if (scenario !== 'remote') f.runtime.store.saveWorker({ ...f.worker, target: undefined });
+    const receipt = await f.runtime.invoke(f.otherTurn(), 'bridge_cancel_worker', { workerId: f.worker.id }) as { stopped: boolean; archivedAt?: string };
+    const expected = scenario === 'local-before-reboot';
+    assert.equal(receipt.stopped, expected); assert.equal(!!receipt.archivedAt, expected);
+    assert.equal(f.runtime.store.getJob(f.job.id)?.status, 'uncertain');
+    assert.deepEqual(f.runtime.store.getJob(f.job.id)?.nativeResult, f.report);
+    assert.equal(f.interrupts, 0);
+  });
+}
 
 test('unknown stop evidence neither archives nor claims stopped, and a later explicit cancellation can reconcile it', async t => {
   const f = fixture(t);

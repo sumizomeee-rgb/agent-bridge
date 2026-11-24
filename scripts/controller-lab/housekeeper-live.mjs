@@ -103,7 +103,7 @@ export async function runHousekeeperLive(options) {
     'Current notebook default must be ordinary Codex gpt-6.1-sol xhigh; lab will not override it');
 
     const build = (seed) => {
-      execution = { codex: new CodexAdapter(source.commands.codex, env), claude: new ClaudeAdapter(source.commands.claude, env) };
+      execution = { codex: CodexAdapter.managed(env), claude: new ClaudeAdapter(source.commands.claude, env) };
       host = new HostRuntime({ ...sourceHost, rootDataDir: join(directory, 'host'), configs: [config], controllerConfigs: [config], spaces: [],
         principals: [{ id: principalId, accounts: { [config.botId]: rawOwner } }] },
       async () => { throw new Error('Lab forbids bridge restart'); }, () => {});
@@ -153,7 +153,7 @@ export async function runHousekeeperLive(options) {
             onBridgeLifecycle: async () => {}, syncSlashCommands: async () => {}, syncGroupSlashCommands: async () => {}, failureText: error => redact(error.message) };
         },
         createControllerAdapters: (_selected, _env, _execution, invoke) => {
-          const native = new NativeControllerAdapter(source.commands.codex, env, { agent: 'codex', dataDir: config.dataDir,
+          const native = new NativeControllerAdapter(source.commands.codex, env, { agent: 'codex', managedCodexRuntime: true, dataDir: config.dataDir,
             contextWorkspace: context, internalBotCommunicationEnabled: false, metadataAdapter: execution.codex,
             defaultModels: config.defaultModels, identity: { botId: config.botId, aliases: [] },
             invokeTool: async (turn, name, args, id) => {

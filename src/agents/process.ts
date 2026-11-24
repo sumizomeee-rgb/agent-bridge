@@ -49,6 +49,11 @@ async function within(promise: Promise<unknown>, milliseconds: number): Promise<
   } finally { clearTimeout(timeout); }
 }
 
+export interface AgentRetirementFailure {
+  cleanupError: string;
+  stopEvidence?: AgentStopEvidence;
+}
+
 export interface AgentStopEvidence {
   pid?: number;
   graceful: boolean;
@@ -109,7 +114,7 @@ export function processStopFailure(error: unknown, result = completedResultFromE
 
 /** 原生成功回执与 CLI 收尾独立；失败只保留诊断，退出证明前仍由适配器持有会话。 */
 export function retireCompletedTurn(transport: Pick<JsonLineProcess, 'stop'> & Partial<Pick<JsonLineProcess, 'stopEvidence' | 'retireCompleted' | 'onStopped'>>,
-  result: AgentResult, stopped: () => void): void {
+  result: AgentResult, stopped: () => void, onFailure?: (failure: AgentRetirementFailure) => void): void {
   result.processStopped = false;
   let released = false, removeStopped: (() => void) | undefined;
   const release = () => {
@@ -122,8 +127,13 @@ export function retireCompletedTurn(transport: Pick<JsonLineProcess, 'stop'> & P
   removeStopped = transport.onStopped?.(release);
   void (async () => {
     try { await (transport.retireCompleted?.() ?? transport.stop(true)); release(); }
-    catch (error) { result.cleanupError = safeError(error instanceof Error ? error.message : error, 'CLI 收尾未确认'); }
-    finally { if (transport.stopEvidence) result.stopEvidence = transport.stopEvidence; }
+    catch (error) {
+      const detail = error instanceof Error && error.cause instanceof Error ? error.cause.message : error instanceof Error ? error.message : error;
+      result.cleanupError = safeError(detail, 'CLI 收尾未确认');
+      if (transport.stopEvidence) result.stopEvidence = transport.stopEvidence;
+      // A persistence observer cannot turn the saved native result into an unhandled rejection.
+      try { onFailure?.({ cleanupError: result.cleanupError, stopEvidence: result.stopEvidence }); } catch {}
+    }
   })();
   if (transport.stopEvidence) result.stopEvidence = transport.stopEvidence;
 }
@@ -155,6 +165,7 @@ export class JsonLineProcess {
   private stopConfirmed = false;
   private completedStop: Promise<void> | null = null;
   private completedStopRequested = false;
+  private completedCleanup: ReturnType<typeof stopCompletedCli> | null = null;
 
   constructor(private readonly command: AgentCommand, extraArgs: string[], cwd: string, env: NodeJS.ProcessEnv,
     private readonly stopHelper?: (script: string, command: string) => ChildProcessWithoutNullStreams) {
@@ -170,6 +181,8 @@ export class JsonLineProcess {
     });
     // Drain diagnostic output without retaining prompts, secrets, or tool output.
     this.child.stderr.on('data', () => {});
+    // A lost diagnostic pipe cannot abort the protocol or escape to the bridge host.
+    this.child.stderr.on('error', () => {});
     this.child.on('error', (error) => this.fail(new Error(`无法启动 Agent 进程：${safeError(error.message, '启动失败')}`)));
     this.child.stdin.on('error', () => this.fail(new Error('Agent 输入连接已断开。')));
     this.child.stdout.on('error', () => this.fail(new Error('Agent 输出连接已断开。')));
@@ -290,7 +303,12 @@ export class JsonLineProcess {
   private requestForcedStop(): Promise<void> {
     if (this.canRetryStop()) { this.forcedStop = null; this.retryableStop = false; }
     if (!this.forcedStop) {
-      const operation = this.stopForced(); this.forcedStop = operation;
+      const cleanup = this.completedCleanup;
+      const operation = cleanup ? cleanup.then(async result => {
+        if (result.stopped && await within(this.exited.promise, 1000)) this.establishStop('cli-stop');
+        else await this.stopForced();
+      }) : this.stopForced();
+      this.forcedStop = operation;
       void operation.catch(() => {
         // stopWindowsTree 返回前已关闭授权窗口，迟到的旧 helper 只能收到 SKIP。
         this.retryableStop = process.platform === 'win32' && !this.taskkillAttempted && !this.exited.settled;
@@ -312,6 +330,13 @@ export class JsonLineProcess {
     return this.gracefulStop ??= this.stopGraceful();
   }
 
+  private async cleanupCompletedCli() {
+    const operation = stopCompletedCli(this.child, this.command, () => !this.forceRequested);
+    this.completedCleanup = operation;
+    try { return await operation; }
+    finally { if (this.completedCleanup === operation) this.completedCleanup = null; }
+  }
+
   /** Successful native result only; explicit cancellation retains its separate tree-stop contract. */
   retireCompleted(): Promise<void> {
     if (this.confirmStopped()) return Promise.resolve();
@@ -319,15 +344,20 @@ export class JsonLineProcess {
       try { await this.stop(true); return; } catch (error) { if (this.forceRequested) throw error; }
       if (this.confirmStopped()) return;
       this.completedStopRequested = true;
-      const cleanup = await stopCompletedCli(this.child, this.command);
+      let cleanup = await this.cleanupCompletedCli();
+      if (cleanup.retryable && !this.forceRequested && !this.exited.settled)
+        cleanup = await this.cleanupCompletedCli();
       if (this.forceRequested) { await this.forcedStop; return; }
       if (!cleanup.authorized) this.completedStopRequested = false;
       await within(this.exited.promise, 1000);
       if (!cleanup.authorized && this.exited.settled) {
         this.confirmStopped(); return;
       }
-      if (!cleanup.stopped || !this.exited.settled) throw new AgentProcessStopError(this.child.pid, undefined,
-        cleanup.reason ? { cause: new Error(cleanup.reason) } : undefined, this.stopEvidence);
+      if (!cleanup.stopped || !this.exited.settled) {
+        this.completion = 'unconfirmed';
+        throw new AgentProcessStopError(this.child.pid, undefined,
+          cleanup.reason ? { cause: new Error(cleanup.reason) } : undefined, this.stopEvidence);
+      }
       this.lastGraceful = false;
       await within(this.closed.promise, 100);
       this.establishStop('cli-stop');
@@ -392,6 +422,7 @@ finally {if($treeKiller){$treeKiller.Dispose()};if($targetProcess){$targetProces
       { shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const finished = deferred<void>(), ready = deferred<void>(); let buffer = '', permissionOpen = true, authorized = false;
     helper.stdin.on('error', () => {}); helper.stderr.on('data', () => {});
+    helper.stderr.on('error', () => {}); helper.stdout.on('error', () => {});
     helper.stdout.setEncoding('utf8');
     helper.stdout.on('data', (part: string) => {
       buffer += part;

@@ -1655,11 +1655,17 @@ export class HostRuntime {
     this.closed = true; await Promise.allSettled([...this.ingressTails.values()]); await this.controlTail; await Promise.allSettled([...this.spaceTails.values()]); await this.pumpDone;
     await Promise.allSettled([...this.preparations.values(), ...this.budgetNotices]);
     const failures: unknown[] = [];
-    for (const bot of this.bots.values()) try { await bot.close(); } catch (error) { failures.push(error); }
+    for (const [id, bot] of this.bots) try { await bot.close(); } catch (error) {
+      const detail = error instanceof Error ? error.message.replace(/\r?\n/g, ' | ') : String(error);
+      failures.push(new Error(id + ': ' + detail, { cause: error }));
+    }
     const bound = new Set([...this.bots.values()].map(bot => bot.core));
     for (const core of this.controllers.values()) if (!bound.has(core)) try { await core.close(); } catch (error) { failures.push(error); }
     this.inbox.close(); this.store.close();
-    if (failures.length) throw new AggregateError(failures, '部分 Bot 的停止尚未确认');
+    if (failures.length) {
+      const details = failures.map(error => error instanceof Error ? error.message : String(error));
+      throw new AggregateError(failures, '部分 Bot 的停止尚未确认: ' + details.join(' | '));
+    }
   }
 }
 
