@@ -198,6 +198,12 @@ export class HostRuntime {
     if (this.controllers.has(id) && this.controllers.get(id) !== core) throw new Error('Controller is already attached.');
     this.controllers.set(id, core);
   }
+  async detachStoppedBot(bot: BotRuntime): Promise<void> {
+    await bot.close();
+    const { botId, controllerId } = bot.config;
+    if (botId && this.bots.get(botId) === bot) this.bots.delete(botId);
+    if (controllerId && this.controllers.get(controllerId) === bot.core) this.controllers.delete(controllerId);
+  }
   private executorDirectory(): ReturnType<NonNullable<ControllerCoreHooks['executorDirectory']>> {
     return { id: key('executor-directory', this.config.rootDataDir), recipients: [...this.controllers].flatMap(([controllerId, core]) => {
       const config = core.config, owner = config.ownerPrincipalId, userId = config.controllerUserId;
@@ -255,20 +261,23 @@ export class HostRuntime {
   /** Resolve old native ownership before manager recovery can start either a DM or group turn. */
   async prepareRecoveryBots(): Promise<void> {
     for (const [botId, bot] of this.bots) {
-      if (this.failures.has(botId)) continue;
-      const uncertain = this.store.listEvents(botId).filter(event => event.state === 'uncertain');
-      for (const event of uncertain) {
-        const controller = this.store.controllerForBot(botId);
-        if (controller?.generation === event.generation && await bot.confirmControllerStopped(controller.conversationId)) {
-          this.store.finishEvent(event.id, event.decision === 'silent' ? 'silent' : 'failed', 'prior native process confirmed stopped before Bot recovery; no replay');
-        } else {
-          const reason = '上次主控原生进程停止状态未确认；此 Bot 暂不启动，其他 Bot 可继续。';
-          this.failures.set(botId, reason); this.report(`HOST_NATIVE_STOP_UNCONFIRMED bot=${botId} event=${event.id}`);
-          try { await bot.close(); } catch (error) { this.report('BOT_CLOSE_FAILED ' + String(error)); }
-          break;
-        }
+      if (!this.failures.has(botId)) await this.prepareRecoveryBot(bot);
+    }
+  }
+  async prepareRecoveryBot(bot: BotRuntime): Promise<boolean> {
+    const botId = bot.config.botId!;
+    for (const event of this.store.listEvents(botId).filter(event => event.state === 'uncertain')) {
+      const controller = this.store.controllerForBot(botId);
+      if (controller?.generation === event.generation && await bot.confirmControllerStopped(controller.conversationId)) {
+        this.store.finishEvent(event.id, event.decision === 'silent' ? 'silent' : 'failed', 'prior native process confirmed stopped before Bot recovery; no replay');
+      } else {
+        const reason = '上次主控原生进程停止状态未确认；此 Bot 暂不启动，其他 Bot 可继续。';
+        this.failures.set(botId, reason); this.report(`HOST_NATIVE_STOP_UNCONFIRMED bot=${botId} event=${event.id}`);
+        try { await bot.close(); } catch (error) { this.report('BOT_CLOSE_FAILED ' + String(error)); }
+        return false;
       }
     }
+    return true;
   }
   private rawUser(config: BridgeConfig,user:string):string|null {
     if(user===config.controllerUserId&&config.ownerPrincipalId)return this.ownerAccount(config.botId!,config.ownerPrincipalId) ?? null;

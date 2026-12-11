@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { workspaceFile } from './workspace-layout.js';
 import { loadHostConfig, projectRoot, safeError } from './config.js';
 import { acquireInstanceLock } from './instance-lock.js';
-import { BotRuntime } from './bot-runtime.js';
+import { BotStartup } from './bot-startup.js';
 import { ControllerCore } from './controller/core.js';
 import { ExternalControllerAdapter } from './controller/external.js';
 import { ExternalControllerServer } from './controller/external-server.js';
@@ -36,6 +36,7 @@ const log = (text: string): void => {
 };
 let restart: RestartService;
 let host: HostRuntime;
+let botStartup: BotStartup | undefined;
 let closing: Promise<void> | undefined;
 let handlingFatal = false;
 let poll: ReturnType<typeof setInterval> | undefined;
@@ -48,15 +49,29 @@ const reportStopFailure = (error: unknown): void => {
   const active = [...new Set(process.getActiveResourcesInfo())].sort().join(',');
   log('STOP_FAILED ' + safeError(error, secrets) + ' active=' + active);
 };
+function beginHostDrain(): void {
+  botStartup?.pause();
+  host?.beginDrain();
+}
+function isHostIdle(): boolean {
+  return (botStartup?.isIdle() ?? true) && host.isIdle();
+}
+function reportHostAvailability(): void {
+  const controllers = [...host.controllers.values()].filter(core => core.isReady()).length;
+  const bots = [...host.bots.values()].filter(bot => bot.isReady()).length;
+  log(`${controllers ? 'HOST_READY' : 'HOST_WAITING_FOR_BOTS'} controllers=${controllers}/${config.controllerConfigs.length} bots=${bots}/${config.configs.length}`);
+}
 async function shutdown(planned = false): Promise<void> {
   if (closing) return closing;
   closing = (async () => {
     if (poll) clearInterval(poll);
     setRemoteDeploymentHook(undefined);
-    host?.beginDrain();
+    botStartup?.pause();
     log(planned ? 'RESTART_STOPPING' : 'STOPPING');
     try {
       await closeResources([
+        { name: 'host intake', close: beginHostDrain },
+        { name: 'bot startup', close: () => botStartup?.close() },
         { name: 'transaction retention', close: () => transactionRetention?.close().catch(error => log('TRANSACTION_RETENTION_STOP_FAILED ' + safeError(error, secrets))) },
         { name: 'remote deployments', close: () => deployments?.close() },
         { name: 'external server', close: () => externalServer?.close() },
@@ -104,8 +119,9 @@ try {
   setRemoteDeploymentHook((target, cwd) => deployments!.ensure(target, cwd));
   deployments.start();
   host = new HostRuntime(config, origin => Promise.resolve(restart.request(origin)), log);
+  botStartup = new BotStartup(host, log, { onReady: () => { restart.ready(); reportHostAvailability(); } });
   restart = new RestartService(config.rootDataDir, {
-    supervised: process.env.BRIDGE_SUPERVISED === '1', beginDrain: () => host.beginDrain(), isIdle: () => host.isIdle(),
+    supervised: process.env.BRIDGE_SUPERVISED === '1', beginDrain: beginHostDrain, isIdle: isHostIdle,
     shutdown: () => shutdown(true), onShutdownComplete: code => { restart.close(); exitHost(code); },
     onPhase: phase => { if (phase !== 'ready') for (const bot of host.bots.values()) void bot.transport.onBridgeLifecycle({ phase }).catch(error => log('LIFECYCLE_FAILED ' + safeError(error, secrets))); },
     onError: error => log('RESTART ' + safeError(error, secrets)),
@@ -115,37 +131,35 @@ try {
     platforms: [...new Set(config.configs.map(c=>c.platform))], controllers:config.controllerConfigs.map(c=>c.controllerId), profiles: config.configs.map(c => c.profile), bots: config.configs.map(c => c.botId) }));
   if (existsSync(stopFile)) unlinkSync(stopFile);
   if (existsSync(drainStopFile)) unlinkSync(drainStopFile);
-  // Verify each actual app and reserve its own identity, while keeping a failed Bot isolated.
-  for (const selected of config.configs) {
-    try {
-      const bot = new BotRuntime(selected, host.hooks(selected)); host.attach(bot);
-      await bot.verify();
-    }
-    catch (error) { host.failures.set(selected.botId!, safeError(error, secrets)); log(`BOT_UNAVAILABLE ${selected.botId} ${safeError(error, secrets)}`); }
-  }
+  // Reserve every verified app identity before any chatbot starts receiving.
+  for (const selected of config.configs) await botStartup.verify(selected);
   for (const selected of config.controllerConfigs.filter(item=>!item.botId)) {
     try { host.attachCore(new ControllerCore(selected, host.controllerHooks(selected))); }
     catch (error) { host.failures.set(selected.controllerId!, safeError(error, secrets)); log(`CONTROLLER_UNAVAILABLE ${selected.controllerId} ${safeError(error, secrets)}`); }
   }
   await host.prepareRecoveryBots();
   for (const { botId, controllerId } of config.controllerConfigs) {
-    const id = botId ?? controllerId!;
-    const runtime = botId ? host.bots.get(botId) : host.controllers.get(id);
-    if (!runtime || host.failures.has(id)) continue;
-
+    if (botId) {
+      const bot = host.bots.get(botId);
+      if (bot && !host.failures.has(botId)) await botStartup.start(bot);
+      continue;
+    }
+    const id = controllerId!, core = host.controllers.get(id);
+    if (!core || host.failures.has(id)) continue;
     try {
-      await runtime.start();
+      await core.start();
     } catch (error) {
       const detail = safeError(error, secrets);
       host.failures.set(id, detail);
-      log(`${botId ? 'BOT_START_FAILED' : 'CONTROLLER_START_FAILED'} ${id} ${detail}`);
-      if (!botId) {
-        await runtime.close().catch(failure => log('CONTROLLER_CLOSE_FAILED ' + safeError(failure, secrets)));
-      }
+      log(`CONTROLLER_START_FAILED ${id} ${detail}`);
+      await core.close().catch(failure => log('CONTROLLER_CLOSE_FAILED ' + safeError(failure, secrets)));
     }
   }
-  if (![...host.controllers.values()].some(core=>core.isReady())) throw new Error('没有可用的主控，宿主未就绪。');
-  await host.recover(); restart.ready();
+  if (!botStartup.hasRetries && ![...host.controllers.values()].some(core => core.isReady())) {
+    throw new Error('没有可用的主控，宿主未就绪。');
+  }
+  await host.recover();
+  if ([...host.controllers.values()].some(core => core.isReady())) restart.ready();
   const externalControllers = [...host.controllers].filter(([,core])=>core.isReady() && core.config.controllerBackend?.kind==='external');
   if(externalControllers.length) {
     externalServer=new ExternalControllerServer({hostDataDir:config.rootDataDir,controllers:externalControllers.map(([id,core])=>({
@@ -167,7 +181,7 @@ try {
     const location=await externalServer.start();log(`EXTERNAL_READY controllers=${externalControllers.map(([id])=>id).join(',')} endpoint=${location.host}:${location.port}`);
   }
   await Promise.all([...host.bots].filter(([id]) => !host.failures.has(id)).map(([, bot]) => bot.publishReadyLifecycle()));
-  log(`HOST_READY controllers=${[...host.controllers.values()].filter(core=>core.isReady()).length}/${config.controllerConfigs.length} bots=${[...host.bots.values()].filter(bot=>bot.isReady()).length}/${config.configs.length}`);
+  reportHostAvailability();
   transactionRetention = new TransactionRetentionService(config.controllerConfigs.map(c => join(c.contextWorkspace ?? c.workspace, 'bridge-transaction-sync')), log);
   transactionRetention.start();
   const stopHost = async (): Promise<void> => {
@@ -175,8 +189,8 @@ try {
     if (!handlingFatal) exitHost(0);
   };
   const handleStopFailure = (error: unknown): void => { reportStopFailure(error); exitHost(76); };
-  const drainStop = new DrainStop({ beginDrain: () => { host.beginDrain(); log('MAINTENANCE_DRAINING'); },
-    isIdle: () => host.isIdle(), shutdown: stopHost });
+  const drainStop = new DrainStop({ beginDrain: () => { beginHostDrain(); log('MAINTENANCE_DRAINING'); },
+    isIdle: isHostIdle, shutdown: stopHost });
   poll = setInterval(() => {
     const stopping = existsSync(stopFile) ? stopHost() : drainStop.check(existsSync(drainStopFile));
     void stopping.catch(handleStopFailure);
@@ -193,6 +207,7 @@ try {
     void fatalExitCode(shutdown, reportStopFailure).then(exitHost);
   });
   process.on('unhandledRejection', error => log('ERROR ' + safeError(error, secrets)));
+  botStartup.scheduleRetries();
 } catch (error) {
   log('START_FAILED ' + safeError(error, secrets));
   exitHost(await fatalExitCode(shutdown, reportStopFailure));

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { BotConnectionError, temporaryHttpStatus, temporaryNetworkError } from './bot-connection.js';
 import { receiveIncomingFiles, type IncomingFile } from './incoming-files.js';
 import { mkdir, open, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -285,7 +286,7 @@ export class DiscordTransport {
       this.resolveReady = resolve;
       this.rejectReady = reject;
     });
-    this.readyTimer = setTimeout(() => this.fail(new Error('等待 Discord READY 超时。')),
+    this.readyTimer = setTimeout(() => this.fail(new BotConnectionError('等待 Discord READY 超时。')),
       this.options.readyTimeoutMs ?? 120_000);
     void this.connect();
     return this.startPromise;
@@ -541,10 +542,16 @@ export class DiscordTransport {
   }
 
   async verifyIdentity(): Promise<string> {
-    const application = await this.rest('/applications/@me', 'GET');
+    const readIdentity = (path: string) => this.rest(path, 'GET').catch((error: unknown) => {
+      if (error instanceof DiscordRestError ? temporaryHttpStatus(error.status) : temporaryNetworkError(error)) {
+        throw new BotConnectionError('Discord 身份验证暂时不可用。', { cause: error });
+      }
+      throw error;
+    });
+    const application = await readIdentity('/applications/@me');
     if (!record(application) || !snowflake(application.id)) throw new Error('Discord 没有返回有效应用标识。');
     this.applicationId = application.id;
-    const user = await this.rest('/users/@me', 'GET');
+    const user = await readIdentity('/users/@me');
     if (!record(user) || !snowflake(user.id) || user.bot !== true || typeof user.username !== 'string') throw new Error('Discord 没有返回有效机器人账号身份。');
     this.botUser = { id: user.id, username: user.username };
     return application.id;

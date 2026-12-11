@@ -185,7 +185,11 @@ export class BotRuntime {
     await this.transport.sendText(channel, redactText(text, this.secrets), options ? { ...options,
       ...(options.presentation ? { presentation: mapPresentation(options.presentation, s => redactText(s, this.secrets)) } : {}) } : undefined);
   }
-  beginDrain(): void { this.ingress.pause(); this.core.beginDrain(); }
+  beginDrain(): void {
+    if (this.closed) return;
+    this.ingress.pause();
+    this.core.beginDrain();
+  }
   isIdle(): boolean { return this.core.isIdle() && this.transport.isIdle(); }
   close():Promise<void>{
     if(this.closePromise)return this.closePromise;

@@ -1,4 +1,5 @@
 import { FILE_LIMITS } from './attachment-limits.js';
+import { BotConnectionError, temporaryHttpStatus } from './bot-connection.js';
 import { feishuPresentationCards, type BridgePresentation } from './presentation.js';
 import { BRIDGE_LIFECYCLE_COPY, type BridgeLifecycleEvent } from './lifecycle.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -96,7 +97,13 @@ export class FeishuTransport {
     return this.request(path, method, body, signal, await this.tenantToken());
   }
   async verifyIdentity(): Promise<string> {
-    const data = await this.api('/bot/v3/info');
+    const data = await this.api('/bot/v3/info').catch((error: unknown) => {
+      if (error instanceof FeishuRequestError && (temporaryHttpStatus(error.diagnostic.httpStatus)
+        || error.diagnostic.httpStatus === undefined && (error.retryable || error.diagnostic.cause?.some(cause => cause.name === 'TimeoutError')))) {
+        throw new BotConnectionError(error.message, { cause: error });
+      }
+      throw error;
+    });
     this.botUser = { username: String(data.bot?.app_name ?? data.bot?.name ?? 'Feishu Bot'),
       ...(typeof data.bot?.open_id === 'string' && /^ou_[a-zA-Z0-9_-]+$/.test(data.bot.open_id) ? { id: data.bot.open_id } : {}) };
     return this.config.applicationId!;
@@ -129,12 +136,14 @@ export class FeishuTransport {
       handshakeTimeoutMs: 15_000, wsConfig: { pingTimeout: 60 },
       logger: { error: () => this.log('FEISHU_WS_ERROR'), warn: () => this.log('FEISHU_WS_WARN'), info: () => {}, debug: () => {}, trace: () => {} },
     };
-    this.socket = (this.options.socketFactory ?? (settings => new WSClient(settings)))(parameters);
-    const timer = setTimeout(() => failed(new Error('飞书长连接启动超时。')), 20_000);
+    const socket = this.socket = (this.options.socketFactory ?? (settings => new WSClient(settings)))(parameters);
+    const timer = setTimeout(() => failed(new BotConnectionError('飞书长连接启动超时。')), 20_000);
     try {
-      await this.socket.start({ eventDispatcher: new EventDispatcher({}).register({ 'im.message.receive_v1': data => this.receiveEvent(data) }) });
-      await connected;
-    } catch (error) { this.socket.close({ force: true }); throw error; }
+      const started = Promise.resolve().then(() => socket.start({
+        eventDispatcher: new EventDispatcher({}).register({ 'im.message.receive_v1': data => this.receiveEvent(data) }),
+      }));
+      await Promise.all([started, connected]);
+    } catch (error) { socket.close({ force: true }); throw error; }
     finally { clearTimeout(timer); }
   }
   private messageId(message: Json): string {

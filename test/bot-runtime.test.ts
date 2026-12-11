@@ -110,6 +110,17 @@ function setup(t: TestContext, options: { root?: string; appId?: string; control
     get ready() { return ready; }, get reconnected() { return reconnected; } };
 }
 
+test('Bot 启动失败关闭收件箱后，维护停机可以继续排空', async t => {
+  const f = setup(t);
+  await f.bot.verify();
+  f.transport.failStart = true;
+  await assert.rejects(f.bot.start(), /离线成员/);
+  assert.equal(f.transport.closed, 1);
+  assert.doesNotThrow(() => f.bot.beginDrain());
+  await f.bot.close();
+  assert.equal(f.transport.closed, 1);
+});
+
 test('真实 BotRuntime 派工准备失败后正常确认仍保留红点，显式点掉才清除', async t => {
   const f = setup(t); await f.bot.verify(); await f.bot.start();
   const originalRun = f.controllers.codex.run.bind(f.controllers.codex);
