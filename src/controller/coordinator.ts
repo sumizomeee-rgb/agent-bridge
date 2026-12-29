@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { ControllerImageResult } from './image-content.js';
 import { harnessText } from '../harness.js';
 import type { AgentInput, AgentResult, AgentTurn, PrivateInputBatch } from '../types.js';
 import { abortError, deferred, isObject, type JsonObject } from '../agents/process.js';
@@ -27,6 +29,7 @@ export interface ControllerCoordinationState {
   turn: AgentTurn;
   completed: ReturnType<typeof deferred<AgentResult>>;
   toolCalls: number; helpCalls?: number;
+  lastTool?: { index: number; digest: string; count: number };
   publicCalls: number;
   silent?: boolean;
   restartAccepted: boolean;
@@ -50,6 +53,31 @@ export interface ControllerCoordinationState {
 export function createControllerCoordinationState(turn: AgentTurn, options: { replyRecovery?: boolean } = {}): ControllerCoordinationState {
   return { turn, completed: deferred<AgentResult>(), toolCalls: 0, publicCalls: 0, restartAccepted: false, sealed: false,
     inFlightTools: new Map(), ...(options.replyRecovery ? { replyRecovery: true } : {}) };
+}
+
+const TOOL_REMINDER = 12;
+const DEFAULT_TOOL_LIMIT = 48;
+
+function toolNotice(active: ControllerCoordinationState, index: number, limit: number, name: string, args: JsonObject,
+  outcome: unknown, failed = false): string {
+  const digest = createHash('sha256').update(canonicalControllerJSON([name, args, failed,
+    outcome instanceof ControllerImageResult ? outcome.metadata : outcome])).digest('hex');
+  // A late parallel receipt must not displace a newer one or invent a sequence.
+  const last = active.lastTool;
+  const count = last && last.index + 1 === index && last.digest === digest ? last.count + 1 : 1;
+  if (!last || last.index < index) active.lastTool = { index, digest, count };
+  if (index === limit) return harnessText('controller.tool_limit', { limit: String(limit) });
+  const notices: string[] = [];
+  if (index === TOOL_REMINDER) notices.push(harnessText('controller.tool_progress', { used: String(index) }));
+  if (count === 3) notices.push(harnessText('controller.tool_repeated'));
+  return notices.join(' ');
+}
+
+function withToolNotice(result: unknown, notice: string): unknown {
+  if (!notice) return result;
+  if (result instanceof ControllerImageResult) return new ControllerImageResult({ ...result.metadata, bridgeNotice: notice }, result.data);
+  if (typeof result === 'string') return result + '\n[桥] ' + notice;
+  return isObject(result) && !Array.isArray(result) ? { ...result, bridgeNotice: notice } : { result, bridgeNotice: notice };
 }
 
 /** Shared controller decisions. Native wires and external ports only transport inputs and completion events. */
@@ -83,7 +111,7 @@ export class ControllerCoordinator {
         this.rejectSealed(active);
       }
       if (inputError) throw inputError;
-      return this.invokeOnce(active, name, args, callId).finally(() => {
+      return this.invokeOnce(active, name, args, callId, terminal).finally(() => {
         if (active.privateFinalCallId === callId && !active.sealed) active.privateFinalCallId = undefined;
       });
     })();
@@ -116,7 +144,7 @@ export class ControllerCoordinator {
     active.replyPausePromise = pause; active.publicationPromise = pause;
     return pause;
   }
-  private async invokeOnce(active: ControllerCoordinationState, name: string, args: JsonObject, callId: string): Promise<unknown> {
+  private async invokeOnce(active: ControllerCoordinationState, name: string, args: JsonObject, callId: string, terminal: boolean): Promise<unknown> {
     if (active.turn.preparing) throw new Error('目标会话准备轮次禁止工具、副作用和公开回复。');
     if (name === 'bridge_help') {
       if (active.turn.signal.aborted) throw abortError();
@@ -141,8 +169,24 @@ export class ControllerCoordinator {
     const scenePause = !active.replyRecovery && (active.turn.onSceneCheck || active.turn.onPrivateInputCheck || active.sceneRefreshPending) ? await this.checkScene(active, name, args, callId) : undefined;
     if (scenePause) return scenePause;
     if (active.sealed) this.rejectSealed(active);
-    if (++active.toolCalls > (this.options.maxToolCalls ?? 12)) { active.completed.reject(new Error('主控本轮协调调用过多，已停止继续派发。')); throw new Error('主控协调调用上限'); }
     if (active.turn.signal.aborted) throw abortError();
+    if (terminal) return this.execute(active, name, args, callId);
+    const limit = this.options.maxToolCalls ?? DEFAULT_TOOL_LIMIT;
+    if (active.toolCalls >= limit) return { performed: false, toolLimitReached: true,
+      message: harnessText('controller.tool_limit', { limit: String(limit) }) };
+    // Reserve synchronously before starting work, including parallel calls in the same batch.
+    const index = ++active.toolCalls;
+    let result: unknown;
+    try { result = await this.execute(active, name, args, callId); }
+    catch (error) {
+      if (active.sealed || active.turn.signal.aborted || !(error instanceof Error)) throw error;
+      const notice = toolNotice(active, index, limit, name, args, error.message, true);
+      if (!notice) throw error;
+      throw new Error(error.message + '\n[桥] ' + notice, { cause: error });
+    }
+    return withToolNotice(result, toolNotice(active, index, limit, name, args, result));
+  }
+  private async execute(active: ControllerCoordinationState, name: string, args: JsonObject, callId: string): Promise<unknown> {
     if (name === 'bridge_read_feedback') {
       if (!active.turn.onReadBridgeFeedback) throw new Error('本轮没有错误回执查询通道。');
       if (args.id !== undefined && (typeof args.id !== 'string' || !/^[a-f0-9]{64}$/.test(args.id))
@@ -271,14 +315,14 @@ export class ControllerCoordinator {
     const readonly = ['bridge_delivery_targets', 'bridge_read_group_history', 'bridge_list_controllers', 'bridge_group_context',
       'bridge_search_chat_history', 'bridge_read_chat_history', 'bridge_list_tasks',
       'bridge_read_file', 'bridge_list_directory', 'bridge_list_dispatch_failures',
-      'bridge_list_schedules', 'bridge_list_native_sessions', 'bridge_read_native_session', 'bridge_check_capabilities', 'bridge_list_targets', 'bridge_list_workers'].includes(name);
+      'bridge_list_watches', 'bridge_list_schedules', 'bridge_list_native_sessions', 'bridge_read_native_session', 'bridge_check_capabilities', 'bridge_list_targets', 'bridge_list_workers'].includes(name);
     if (!readonly && active.turn.onPrivateInputCheck && active.privateFinalCallId && active.privateFinalCallId !== callId) return this.privateFinalPendingResult();
     if (!readonly && active.sceneCheckTail) await active.sceneCheckTail;
     if (!readonly && active.turn.onPrivateInputCheck && active.privateFinalCallId && active.privateFinalCallId !== callId) return this.privateFinalPendingResult();
     if (!readonly && active.turn.onPrivateInputCheck && active.sealed) this.rejectSealed(active);
     if (active.sceneRefreshPending) return readonly ? undefined : this.scenePausedResult(active);
     if (active.sceneReassessmentStarted || (!active.turn.onSceneCheck && !active.turn.onPrivateInputCheck)) return undefined;
-    const guarded = ['bridge_start_worker', 'bridge_continue_worker', 'bridge_schedule_worker', 'bridge_schedule_message', 'bridge_send_user',
+    const guarded = ['bridge_register_watch', 'bridge_start_worker', 'bridge_continue_worker', 'bridge_schedule_worker', 'bridge_schedule_message', 'bridge_send_user',
       'bridge_send_message', 'bridge_send_private', 'bridge_update_tasks', 'bridge_ack_dispatch_failure'].includes(name) || (name === 'bridge_start_collaboration' && args.mode === 'public');
     if (!guarded) return undefined;
     const previous = active.sceneCheckTail ?? Promise.resolve();
@@ -317,7 +361,7 @@ export class ControllerCoordinator {
         active.sceneRefreshPending = undefined;
         active.sceneReassessmentStarted = true;
         active.privateFinalCallId = undefined;
-        active.toolCalls = 0; active.helpCalls = 0;
+        active.toolCalls = 0; active.helpCalls = 0; active.lastTool = undefined;
         port.resetDecision(); active.completingDecision = false;
         if (pending.privateInput) {
           await port.continuePrivate(preparePrivateReassessment(active, pending.privateInput));
@@ -335,7 +379,7 @@ export class ControllerCoordinator {
         && active.publicCalls === 0 && !active.silent && !active.sealed && !active.replyRecovery) {
         active.replyRecovery = true;
         active.privateFinalCallId = undefined;
-        active.toolCalls = 0; active.helpCalls = 0;
+        active.toolCalls = 0; active.helpCalls = 0; active.lastTool = undefined;
         port.resetDecision(); active.completingDecision = false;
         const reason = active.publicationPreparationError ? 'final delivery rejected before any send' : 'native decision completed without a private final reply';
         const preparationError = active.publicationPreparationError?.message;

@@ -72,7 +72,9 @@ export interface SessionManagerOptions {
   onPauseSwitch?: (source: Conversation) => Promise<void>; onResumeSwitch?: (source: Conversation) => void | Promise<void>;
   botName?: () => string | undefined;
   mergeDelayMs?: number; receiptIntervalMs?: number; taskRegistry?: TaskRegistry;
-  onStop?: (conversationId: string) => Promise<void>; onDetach?: (conversationId: string) => void | Promise<void>;
+  onStop?: (conversationId: string) => Promise<void>;
+  /** Controller detachment owns cancellation of task wakes before it starts asynchronous cleanup. */
+  onDetach?: (conversationId: string) => void | Promise<void>;
   onInitializeWorkspace?: (turn: AgentTurn) => Promise<unknown>;
   onInitializationError?: (conversation: Conversation, error: unknown) => void;
   onInitializationState?: (conversation: Conversation, outcome: WorkspaceNoticeOutcome) => void | Promise<void>;
@@ -234,7 +236,7 @@ export class SessionManager {
       || this.store.getActive(target.userId)?.id !== target.id || this.store.pendingCount(target.id) > 0 || !retryableControllerFailure(error)) return false;
     this.store.recoveries.schedule({ conversationId: target.id, userId: target.userId, channelId: source.channelId, originMessageId: input.id,
       nativeId: stored.nativeId, agent: stored.agent, cwd: stored.cwd, ...(originalEvent?.reboundFrom ? { reboundFrom: originalEvent.reboundFrom } : {}) }, triggerId, Date.now(),
-      originalEvent ? [{ type: 'text', text: originalEvent.text }] : this.input(messages), scheduled ? '定时唤醒' : originalEvent ? '助手结果汇总' : '用户消息');
+      originalEvent ? [{ type: 'text', text: originalEvent.text }] : this.input(messages), scheduled ? originalEvent?.watchId ? '条件监听' : '定时唤醒' : originalEvent ? '助手结果汇总' : '用户消息');
     this.armControllerRecovery(); return true;
   }
   private assertDispatchFailureTurn(turn:AgentTurn):Conversation {
@@ -862,7 +864,8 @@ export class SessionManager {
       // Commands await and report this rejection; suppress only the unhandled-promise warning.
       void promise.catch(() => undefined);
     }
-    this.options.taskRegistry?.cancelConversation(conversation.id);
+    // Standalone managers and /stop must revoke wakes immediately, before any asynchronous cleanup.
+    if (!detach || !this.options.onDetach) this.options.taskRegistry?.cancelConversation(conversation.id);
     const latest = this.latestMessages.get(conversation.userId);
     if (latest?.conversationId === conversation.id) {
       this.latestMessages.delete(conversation.userId);
@@ -2222,7 +2225,7 @@ export class SessionManager {
         input: continuedInput ?? [{ type: 'text', text: eventText }, ...recoveryImages],
         taskContextPath: context?.contextPath, signal: controller.signal, onProgress: () => {},
         event: { kind: event.purpose === 'controller-recovery' ? 'recovery' : event.purpose === 'executor-message' ? 'executor-message' : observation ? 'worker-progress' : workspaceContext ? 'workspace-context' : event.scheduleKind === 'controller' ? 'wake' : 'worker-result',
-          toolName: event.purpose === 'controller-recovery' ? 'bridge_controller_recovery' : event.purpose === 'executor-message' ? 'bridge_executor_message' : observation ? 'bridge_worker_progress' : workspaceContext ? 'bridge_workspace_context' : event.scheduleKind === 'controller' ? 'bridge_schedule_controller' : 'bridge_worker_result', text: eventText, introductionRequested },
+          toolName: event.purpose === 'controller-recovery' ? 'bridge_controller_recovery' : event.purpose === 'executor-message' ? 'bridge_executor_message' : observation ? 'bridge_worker_progress' : workspaceContext ? 'bridge_workspace_context' : event.watchId ? 'bridge_register_watch' : event.scheduleKind === 'controller' ? 'bridge_schedule_controller' : 'bridge_worker_result', text: eventText, introductionRequested },
         onNativeId: workspaceContext || target.agent === 'external' ? nativeId => {
           if (!current() || !nativeId) return;
           if (target.agent !== 'external' && boundNativeId && boundNativeId !== nativeId) throw new Error('工作区初始化返回了不同父会话');
@@ -2328,7 +2331,7 @@ export class SessionManager {
         ? this.scheduleControllerRecovery(target, originalInput, event.id, error, event) : false;
       const recoveryExhausted = event.purpose === 'controller-recovery' && this.store.recoveries.get(event.controllerRecoveryId!)?.state === 'exhausted';
       const failure = this.failureFeedback(target, event, recoveryExhausted ? 'controllerRecoveryExhausted' : scheduledRecovery ? 'controllerRecoveryScheduled' : noticeCode, error, { stage: failureStage, taskTitle: event.title, taskId: event.taskId, workerResultKnown: event.status === 'completed',
-        sourceLabel: event.purpose === 'controller-recovery' ? this.store.recoveries.get(event.controllerRecoveryId!)?.sourceLabel : scheduledWake ? '定时唤醒' : event.purpose === undefined ? '助手结果汇总' : undefined,
+        sourceLabel: event.purpose === 'controller-recovery' ? this.store.recoveries.get(event.controllerRecoveryId!)?.sourceLabel : scheduledWake ? event.watchId ? '条件监听' : '定时唤醒' : event.purpose === undefined ? '助手结果汇总' : undefined,
         ...(recoveryExhausted ? { recoveryAttempts: this.store.recoveries.get(event.controllerRecoveryId!)!.attempts } : {}),
         ...(controller.signal.aborted ? { stage: 'interrupted' } : {}), ...(deliveryStarted ? { deliveryState: 'uncertain' } : {}) }, event.purpose !== 'housekeeper' && !workspaceContext && !observation && !this.closed && (event.purpose !== 'controller-recovery' || recoveryExhausted));
       if (workspaceContext) {

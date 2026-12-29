@@ -217,8 +217,9 @@ test('migration preserves immutable continuation snapshots and their verified su
   const source = store.createConversation(user, 'codex', f.root), current = store.createConversation(user, 'codex', f.root); store.setActive(user, current.id); store.saveNativeId(current.id, 'native-current'); store.close();
   const handoffs = new SessionHandoffs(f.data); handoffs.prepare(source, current, botA + '|oc_private', [{ role: 'user', text: 'original goal and correction', at: new Date().toISOString() }], []); handoffs.finish(current, botA + '|oc_private', JSON.stringify({ workspaceContext: 'workspace rules', continuation: 'verified prior continuation' }));
   const oldSnapshot = readFileSync(join(f.data, 'session-handoffs', current.id, 'source.json')), oldSummary = readFileSync(join(f.data, 'session-handoffs', current.id, 'context.md'));
-  await migrateHostConfig(f.config, { dryRun: false }); const config = loadHostConfig(['--config', f.config], false).configs[0]!;
-  const migrated = new SessionHandoffs(config.dataDir); assert.equal(migrated.get(current)?.status, 'ready'); assert.deepEqual(readFileSync(join(config.dataDir, 'session-handoffs', current.id, 'source.json')), oldSnapshot); assert.deepEqual(readFileSync(join(config.dataDir, 'session-handoffs', current.id, 'context.md')), oldSummary); assert.match(migrated.prompt(current, botA + '|oc_private'), /只读桥提供的旧会话材料/);
+  const result = await migrateHostConfig(f.config, { dryRun: false });
+  const config = result.bots.find(bot => bot.botId === botA)!;
+  const migrated = new SessionHandoffs(config.dataDir); assert.equal(migrated.get(current)?.status, 'ready'); assert.deepEqual(readFileSync(join(config.dataDir, 'session-handoffs', current.id, 'source.json')), oldSnapshot); assert.deepEqual(readFileSync(join(config.dataDir, 'session-handoffs', current.id, 'context.md')), oldSummary); assert.match(migrated.prompt(current, botA + '|oc_private'), /只读 .*source\.json，重点整理/);
 });
 test('migration explicitly includes inactive other-platform history while starting only one same-platform bot group', async t => {
   const f = fixture(t, 2), discordApp = '123456789012345678', discordUser = '234567890123456789', discordBot = 'discord:' + discordApp;

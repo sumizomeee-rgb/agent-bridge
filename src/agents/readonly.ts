@@ -5,8 +5,9 @@ import { parse, stringify } from 'smol-toml';
 import { isolatedCodexConfig } from '../controller/native.js';
 import { claudeModelSettings } from '../effort.js';
 import { isObject } from './process.js';
+import { CodexLogin } from './codex-login.js';
 
-export interface ReadOnlyRuntime { env: NodeJS.ProcessEnv; args: string[]; cleanup(): void }
+export interface ReadOnlyRuntime { env: NodeJS.ProcessEnv; args: string[]; login?: CodexLogin; cleanup(): void }
 
 /** Fresh CLI state preserves provider/auth routing but excludes inherited MCP, hooks, plugins and skills. */
 export function readOnlyRuntime(agent: 'codex' | 'claude', env: NodeJS.ProcessEnv): ReadOnlyRuntime {
@@ -28,13 +29,16 @@ export function readOnlyRuntime(agent: 'codex' | 'claude', env: NodeJS.ProcessEn
       // Codex exposes shell reads through its local code-mode host; disabling it breaks Read-Only reads too.
       config.features = { ...features, code_mode_host: true, shell_tool: true, unified_exec: true };
       config.sandbox_mode = 'read-only'; config.approval_policy = 'never';
-      writeFileSync(join(root, 'config.toml'), stringify(config), { encoding: 'utf8', mode: 0o600 }); copy(join(source, 'auth.json'), 'auth.json');
+      const login = CodexLogin.open(join(source, 'auth.json'));
+      if (login) config.cli_auth_credentials_store = 'ephemeral';
+      else copy(join(source, 'auth.json'), 'auth.json');
+      writeFileSync(join(root, 'config.toml'), stringify(config), { encoding: 'utf8', mode: 0o600 });
       // Restrict configuration and tools without making the worker's history disposable.
       if (env.BRIDGE_SESSION_SOURCE && env.CODEX_SQLITE_HOME) for (const name of ['sessions', 'archived_sessions']) {
         const destination = join(source, name); mkdirSync(destination, { recursive: true });
         symlinkSync(destination, join(root, name), process.platform === 'win32' ? 'junction' : 'dir');
       }
-      return { env: { ...env, CODEX_HOME: root, BRIDGE_TASK_CONTEXT: undefined }, args: ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '-c', 'mcp_servers={}', '-c', 'plugins={}', '-c', 'agents.enabled=false'], cleanup };
+      return { login, env: { ...env, CODEX_HOME: root, BRIDGE_TASK_CONTEXT: undefined }, args: ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '-c', 'mcp_servers={}', '-c', 'plugins={}', '-c', 'agents.enabled=false'], cleanup };
     }
     const source = env.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(userHome, '.claude');
     const settingsPath = join(source, 'settings.json');

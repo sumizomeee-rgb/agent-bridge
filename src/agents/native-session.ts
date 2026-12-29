@@ -6,9 +6,15 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type { AgentCommand, SessionVisibility } from '../types.js';
 
-export const nativeSessionRuntimeVersion = '0.169.0';
 export function nativeAppServerPath(userHome = homedir()): string {
-  return join(userHome, '.codex', 'bridge', 'runtime', nativeSessionRuntimeVersion, 'bin', process.platform === 'win32' ? 'codex-app-server.exe' : 'codex-app-server');
+  const root = join(userHome, '.codex', 'bridge', 'runtime');
+  const binary = process.platform === 'win32' ? 'codex-app-server.exe' : 'codex-app-server';
+  // The installer publishes immutable verified directories by atomic rename.
+  const versions = existsSync(root) ? readdirSync(root).filter(name => /^\d+\.\d+\.\d+$/.test(name))
+    .sort((a, b) => b.localeCompare(a, 'en', { numeric: true })) : [];
+  const active = versions.find(name => existsSync(join(root, name, 'verified-package.sha256')) &&
+    existsSync(join(root, name, 'bin', binary)));
+  return join(root, active ?? 'uninstalled', 'bin', binary);
 }
 
 const installations = new Map<string, Promise<void>>();
@@ -18,17 +24,41 @@ const managedCodexCommands = new WeakSet<AgentCommand>();
 export function isManagedCodexLaunch(command: AgentCommand): boolean {
   return managedCodexCommands.has(command);
 }
+
+function installRuntime(user: string): Promise<void> {
+  const pending = installations.get(user);
+  if (pending) return pending;
+  const script = fileURLToPath(new URL('../../../scripts/install-native-session-runtime.ps1', import.meta.url));
+  const installation = new Promise<void>((resolve, reject) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', script, '-UserDirectory', user],
+      { windowsHide: true, timeout: 750_000, maxBuffer: 8192 }, error => {
+        if (error) reject(new Error('Codex app-server 安装或更新失败。', { cause: error }));
+        else resolve();
+      });
+  }).finally(() => installations.delete(user));
+  installations.set(user, installation);
+  return installation;
+}
+
+export function startNativeRuntimeUpdates(log: (message: string) => void): void {
+  if (process.platform !== 'win32' || process.env.BRIDGE_CODEX_APP_SERVER) return;
+  const user = process.env.USERPROFILE ?? process.env.HOME ?? homedir();
+  const check = async () => {
+    const before = nativeAppServerPath(user);
+    await installRuntime(user);
+    const after = nativeAppServerPath(user);
+    if (before !== after) log('CODEX_RUNTIME_UPDATED ' + after);
+  };
+  const update = () => void check().catch(error => log('CODEX_RUNTIME_UPDATE_FAILED ' + String(error.cause ?? error).slice(0, 500)));
+  update();
+  setInterval(update, 24 * 60 * 60 * 1000).unref();
+}
+
 export async function ensureNativeAppServer(env: NodeJS.ProcessEnv): Promise<void> {
   const user = env.USERPROFILE ?? env.HOME ?? homedir(), path = env.BRIDGE_CODEX_APP_SERVER ?? nativeAppServerPath(user);
   if (existsSync(path)) return;
   if (env.BRIDGE_CODEX_APP_SERVER || process.platform !== 'win32') throw new Error('登记的原生会话运行时不存在。');
-  let installation = installations.get(path);
-  if (!installation) {
-    installation = new Promise<void>((accept, reject) => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', fileURLToPath(new URL('../../../scripts/install-native-session-runtime.ps1', import.meta.url)), '-UserDirectory', user, '-Version', nativeSessionRuntimeVersion],
-      { windowsHide: true, timeout: 240_000, maxBuffer: 8192 }, (error) => error ? reject(new Error('原生会话运行时安装失败；未回退会暴露会话的旧入口。', { cause: error })) : accept()));
-    installations.set(path, installation);
-  }
-  try { await installation; } finally { installations.delete(path); }
+  await installRuntime(user);
 }
 
 export function codexSessionLaunch(args: string[], env: NodeJS.ProcessEnv): { command: AgentCommand; args: string[] } {

@@ -17,7 +17,7 @@ test('context contraction preserves reviewed command schemas and essential turn 
   assert.match(controllerInstructions, /finish=false/);
   assert.match(controllerInstructions, /DONE/);
   assert.match(controllerInstructions, /performed=false/);
-  assert.equal(sha(JSON.stringify(controllerToolsForCommunication(false).filter(tool => tool.name !== 'bridge_schedule_message').map(tool => ({name:tool.name,inputSchema:tool.inputSchema}))).replace(/\\r\\n/g, '\\n')), '4c090f1334a3c73e78368c5500e36bf280d0181759a5ee5454705657c41c6616');
+  assert.equal(sha(JSON.stringify(controllerToolsForCommunication(false).filter(tool => tool.name !== 'bridge_schedule_message').map(tool => ({name:tool.name,inputSchema:tool.inputSchema}))).replace(/\\r\\n/g, '\\n')), '725c39c94bea045a9b7d86db84b83f78b5ce12ea22ee8c74d5f9cb2359bff096');
   assert.equal(controllerInstructionsForCommunication(true), controllerInstructions);
 });
 

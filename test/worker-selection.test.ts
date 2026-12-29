@@ -21,7 +21,7 @@ function fixture() {
   const dir = ownTemporaryDirectory(mkdtempSync(join(tmpdir(), 'worker-selection-')), 'worker-selection-');
   const turns: AgentTurn[] = [];
   const adapter: AgentAdapter = {
-    async run(turn) { turns.push(turn); turn.onNativeId?.(turn.conversation.nativeId ?? `native-${turn.conversation.id}`); return { nativeId: turn.conversation.nativeId ?? `native-${turn.conversation.id}`, text: turn.text.includes('本次是用户 /new continue') ? JSON.stringify({ continuation: '历史选择测试，不自动续做' }) : 'selection-result', processStopped: true }; },
+    async run(turn) { turns.push(turn); turn.onNativeId?.(turn.conversation.nativeId ?? `native-${turn.conversation.id}`); return { nativeId: turn.conversation.nativeId ?? `native-${turn.conversation.id}`, text: turn.text.startsWith('你是主控的历史续接助手') ? JSON.stringify({ continuation: '历史选择测试，不自动续做' }) : 'selection-result', processStopped: true }; },
     async getModelInfo() { return { defaultModel: 'gpt-6.1-sol', models: ['gpt-6.1-sol', 'gpt-6-luna', 'haiku'].map(id => ({ id, displayName: id, supportedEfforts: ['low', 'medium', 'xhigh'] })) }; },
     async interrupt() {}, async close() {}, async preparePreset() { return {} as never; },
   };

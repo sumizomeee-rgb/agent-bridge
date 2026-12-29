@@ -51,7 +51,7 @@ try {
         }
     }
     # 先检查父目录及完整清单，避免碰撞时只生成一部分模板。
-    $directories = @('bridge-registry', 'bridge-registry\controllers', 'bridge-registry\channels\lark\bots', 'bridge-registry\channels\discord\bots', 'bridge-local', 'bridge-local\host', 'bridge-local\browser', 'bridge-computers', 'bridge-agent-presets', 'bridge-agent-presets\private', 'bridge-capabilities', 'tmp')
+    $directories = @('bridge-registry', 'bridge-registry\controllers', 'bridge-registry\channels\lark\bots', 'bridge-registry\channels\discord\bots', 'bridge-local', 'bridge-local\host', 'bridge-local\browser', 'bridge-computers', 'bridge-agent-presets', 'bridge-agent-presets\private', 'bridge-capabilities', 'bridge-watches', 'tmp')
     foreach ($name in $directories) {
         $directory = Join-Path $workspace $name
         if ([IO.File]::Exists($directory)) {

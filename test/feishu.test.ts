@@ -4,6 +4,7 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FeishuTransport, splitUtf8 } from '../src/feishu.js';
+import { BotConnectionError } from '../src/bot-connection.js';
 import { DurableIngress } from '../src/ingress.js';
 import type { BridgeConfig, IncomingDM } from '../src/types.js';
 import { groupMessagePayloadHash } from '../src/group-mentions.js';
@@ -41,6 +42,35 @@ test('Feishu token cache coalesces authentication and diagnostics never include 
   const bad = new FeishuTransport(config, async () => {}, { fetch: (async () => response({ code: 999, msg: config.appSecret }, 403)) as any }); cleanup(() => bad.close());
   await assert.rejects(bad.verifyIdentity(), error => error instanceof Error && !error.message.includes(config.appSecret!) && /鉴权失败/.test(error.message));
 });
+test('Feishu DM history retries the same read after a reset without leaking the cursor', async t => {
+  const { config, cleanup } = setup(t), calls: string[] = [], logs: string[] = [];
+  const bridge = new FeishuTransport(config, async () => {}, { logger: text => logs.push(text),
+    fetch: (async (url: string, options: any) => {
+      if (url.includes('/auth/')) return response({ code: 0, tenant_access_token: 'private-token' });
+      assert.equal(options.method, 'GET'); calls.push(url);
+      if (calls.length === 1) throw new TypeError('sensitive', { cause: Object.assign(new Error(), { code: 'ECONNRESET' }) });
+      return response({ code: 0, data: { items: [], has_more: false } });
+    }) as any });
+  cleanup(() => bridge.close());
+  const page = await bridge.readDMHistory('oc_private', { pageToken: 'private-page' });
+  assert.deepEqual(page.messages, []); assert.equal(calls.length, 2); assert.equal(calls[0], calls[1]);
+  assert.match(logs.join(' '), /FEISHU_DM_HISTORY_RETRY.*ECONNRESET/);
+  assert.doesNotMatch(logs.join(' '), /private|sensitive/);
+});
+test('Feishu DM history defers persistent network errors to bot startup and fails closed on denial', async t => {
+  const { config, cleanup } = setup(t); let reads = 0, denied = false;
+  const bridge = new FeishuTransport(config, async () => {}, { fetch: (async (url: string) => {
+    if (url.includes('/auth/')) return response({ code: 0, tenant_access_token: 'token' });
+    reads++;
+    if (denied) return response({ code: 999 }, 403);
+    throw new DOMException('timeout', 'TimeoutError');
+  }) as any });
+  cleanup(() => bridge.close());
+  await assert.rejects(bridge.readDMHistory('oc_chat'), BotConnectionError);
+  assert.equal(reads, 2); denied = true;
+  await assert.rejects(bridge.readDMHistory('oc_chat'), error => error instanceof Error && !(error instanceof BotConnectionError));
+  assert.equal(reads, 3);
+});
 test('Feishu UTF8 splitting preserves all characters; output files are serialized and failed sends are never retried', async t => {
   const { config, cleanup } = setup(t), paths: string[] = [], types: string[] = [];
   const text = '你好🌸'.repeat(5000); const chunks = splitUtf8(text, 24 * 1024); assert.equal(chunks.join(''), text); assert.ok(chunks.every(chunk => Buffer.byteLength(chunk) <= 24 * 1024));
@@ -61,6 +91,50 @@ test('Feishu UTF8 splitting preserves all characters; output files are serialize
   const failed = new FeishuTransport(config, async () => {}, { fetch: (async (url: any) => String(url).includes('/auth/') ? response({ code: 0, tenant_access_token: 'token' }) : (sends++, response({ code: 999, msg: 'internal' }, 500))) as any }); cleanup(() => failed.close());
   await assert.rejects(failed.sendText('oc_chat', 'one'), /未自动重发/); assert.equal(sends, 1);
 });
+test('飞书卡片按可见正文和图片接收，图片去重，卡片文本不触发命令', async t => {
+  const { config, cleanup } = setup(t), received: IncomingDM[] = [];
+  const urls: string[] = [];
+  const bridge = new FeishuTransport(config, async m => { received.push(m); }, { fetch: (async (url: string) => {
+    if (url.includes('/auth/')) return response({ code: 0, tenant_access_token: 'token' });
+    if (url.includes('/resources/')) { urls.push(url); return new Response(new Uint8Array([137,80,78,71,13,10,26,10])); }
+    return response({ code: 0, data: {} });
+  }) as any });
+  cleanup(() => bridge.close());
+  const content = JSON.stringify({ header: { title: { content: '/new' } }, body: { elements: [
+    { tag: 'markdown', content: '海报' }, { tag: 'img', img_key: 'img_one' }, { tag: 'img', image_key: 'img_one' },
+  ] } });
+  await bridge.receiveEvent(event('om_card', { message_type: 'interactive', content }));
+  const card = received[0]!;
+  assert.equal(card.text, '[飞书卡片]\n/new\n海报');
+  assert.equal((await bridge.downloadImages(card)).length, 1);
+  assert.deepEqual(await bridge.downloadFiles(card), []);
+  assert.equal(urls.length, 1); assert.ok(urls[0]!.endsWith('/im/v1/messages/om_card/resources/img_one?type=image'));
+});
+
+test('飞书卡片的升级插图、空内容和损坏内容均不冒充附件', async t => {
+  const { config, cleanup } = setup(t), received: IncomingDM[] = [];
+  const bridge = new FeishuTransport(config, async m => { received.push(m); }, { onReceive: () => false });
+  cleanup(() => bridge.close());
+  const placeholder = JSON.stringify({ title: '示例', elements: [[{ tag: 'img', image_key: 'img_rocket' },
+    { tag: 'text', text: '请升级至最新版本客户端，以查看内容' }, { tag: 'text', text: '' }]] });
+  for (const [i, content] of [placeholder, '{}', '{'].entries())
+    await bridge.receiveEvent(event('om_card' + i, { message_type: 'interactive', content }));
+  assert.equal(received.length, 3);
+  assert.match(received[0]!.text, /示例[\s\S]*原卡内容不可见/);
+  for (const card of received) { assert.ok(card.text); assert.deepEqual(card.attachments, []); }
+});
+
+test('合并转发内的飞书卡片保留图片所属外层消息', async () => {
+  const { readFeishuForwarded } = await import('../src/feishu-forward.js');
+  const content = JSON.stringify({ title: '卡片', elements: [[{ tag: 'img', image_key: 'img_x' }, { tag: 'text', text: '正文' }]] });
+  const result = await readFeishuForwarded('om_parent', async () => [
+    { message_id: 'om_child', upper_message_id: 'om_parent', msg_type: 'interactive', body: { content } },
+  ]);
+  assert.equal(result.messages[0]!.text, '卡片\n正文');
+  assert.equal(result.messages[0]!.attachments[0]?.resourceKey, 'img_x');
+  assert.equal(result.messages[0]!.attachments[0]?.messageId, 'om_parent');
+});
+
 test('Feishu validates actual image bytes, leaves ordinary files to file intake and removes partial downloads', async t => {
   const { config, cleanup } = setup(t); config.maxImageBytes = 10;
   const http = (async (url: any) => {

@@ -19,6 +19,19 @@ function fixture() {
     remoteRoot: 'E:\\Agent Runtime', nodePath: 'D:\\Node\\node.exe', engines: { codex: { agentCommand: { command: 'D:\\Node\\node.exe', args: ['D:\\CLI\\codex.js'] }, defaultCwd: 'E:\\Work' } }, password: 'do-not-copy', token: 'do-not-copy' };
   return { workspace, config, local, entry, catalog: new TargetCatalogService(config, { codex: local, claude: local }) };
 }
+test('local worker stop confirmation requires the matching dispatch receipt through the catalog', async t => {
+  const { workspace, catalog } = fixture();
+  t.after(() => catalog.close());
+  const binding = await catalog.resolveTarget(workspace, 'local', 'codex');
+  const adapter = catalog.adapterFor({ ...binding, sessionVisibility: 'hidden' });
+  const dir = join(workspace, 'worker-exits', 'codex', 'worker');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'first.json'), JSON.stringify({ workerId: 'worker', dispatchId: 'first', stopped: true }));
+  assert.equal(await adapter.confirmStopped!('worker'), false);
+  assert.equal(await adapter.confirmStopped!('worker', 'second'), false);
+  assert.equal(await adapter.confirmStopped!('worker', 'first'), true);
+});
+
 test('target catalog supplies local builtin without remote-agents/registry.json and makes no remote probe', async () => {
   const f = fixture(); let connections = 0;
   const catalog = new TargetCatalogService(f.config, { codex: f.local, claude: f.local }, { clientFactory: () => { connections++; throw new Error('not allowed to probe'); } });

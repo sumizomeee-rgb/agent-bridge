@@ -14,6 +14,8 @@ import type { NativeSessionRef } from '../native-sessions.js';
 import type { WorkCounts, WorkerOverview } from '../overview.js';
 import { observeActivity } from '../agents/activity.js';
 import { completedResultFromError, stopEvidenceFromError, isObject, type AgentRetirementFailure } from '../agents/process.js';
+import { WatchScheduler } from './watches/scheduler.js';
+import { watchNames } from './watches/protocol.js';
 import { DeliveryPreparationError, ScheduledMessageDeferredError, executionErrorEvidence } from '../delivery-errors.js';
 import { completedRetirementFailure } from '../agents/retirement.js';
 import { sessionVisibility } from '../agents/worker-session.js';
@@ -30,9 +32,7 @@ import { windowsBootTime } from '../host-status.js';
 import type { ExecutionTargetBinding } from '../remote/types.js';
 
 const workerInstruction = harnessText('worker.execution');
-const workspaceWorkerInstruction = harnessText('worker.context_readonly');
-const workspacePrompt = harnessText('worker.continuation_history');
-const tools = new Set(['bridge_start_worker', 'bridge_continue_worker', 'bridge_cancel_worker', 'bridge_schedule_worker', 'bridge_schedule_controller', 'bridge_schedule_message', 'bridge_list_schedules', 'bridge_cancel_schedule', 'bridge_update_schedule', 'bridge_list_workers', 'bridge_list_targets', 'bridge_handoff_worker', 'bridge_request_restart', 'bridge_check_capabilities', 'bridge_list_native_sessions', 'bridge_read_native_session', 'bridge_adopt_native_session']);
+const tools = new Set([...watchNames, 'bridge_start_worker', 'bridge_continue_worker', 'bridge_cancel_worker', 'bridge_schedule_worker', 'bridge_schedule_controller', 'bridge_schedule_message', 'bridge_list_schedules', 'bridge_cancel_schedule', 'bridge_update_schedule', 'bridge_list_workers', 'bridge_list_targets', 'bridge_handoff_worker', 'bridge_request_restart', 'bridge_check_capabilities', 'bridge_list_native_sessions', 'bridge_read_native_session', 'bridge_adopt_native_session']);
 function pathKey(value: string): string { const result = resolve(value); return process.platform === 'win32' ? result.toLowerCase() : result; }
 function text(value: unknown, label: string, limit: number): string {
   if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value, 'utf8') > limit || value.includes('\0')) throw new Error(`${label}为空或超过限制`);
@@ -106,6 +106,7 @@ export class ControllerRuntime {
   private draining = false;
   private readonly numberedWorkers = new NumberedChoices<{ choice: WorkerChoice; label: string }>();
   private lastWorkCounts: string | undefined;
+  private readonly watches: WatchScheduler;
   private readonly messenger: ExecutorMessenger;
   private messagePoll?: Promise<void>;
   private nextMessagePoll = 0;
@@ -116,6 +117,8 @@ export class ControllerRuntime {
   constructor(private readonly config: BridgeConfig, private readonly adapters: Record<AgentName, AgentAdapter>,
     private readonly registry: TaskRegistry, private readonly callbacks: ControllerRuntimeCallbacks = {}) {
     this.store = new ControllerStore(config.dataDir);
+    this.watches = new WatchScheduler(config.contextWorkspace ?? config.workspace, this.store, () => this.now(),
+      origin => config.allowedUserIds.includes(origin.userId), error => this.error(error));
     this.messenger = new ExecutorMessenger(config.controllerId!, this.store, registry, binding => this.callbacks.targetCatalog!.adapterFor(binding) as MessagePeer,
       (worker, message, userId) => this.callbacks.onExecutorMessage?.(worker, message, userId) ?? false, userId => config.allowedUserIds.includes(userId),
       async () => {
@@ -207,8 +210,8 @@ export class ControllerRuntime {
         const handoffPrompt = handoffs.prompt(target, channelId);
         if (!handoffPrompt) throw new Error('Agent 切换快照不存在。');
         launched = true;
-        const result = await adapter.run({ conversation, text: workspaceWorkerInstruction + workspacePrompt
-          + `\n\n只读工作区入口：${cwd}。` + handoffPrompt + `\n\n本次切换说明（不是执行新任务的授权）：${text(prompt, '切换说明', 128 * 1024)}`,
+        const result = await adapter.run({ conversation, text: prompt === handoffPrompt ? handoffPrompt
+          : handoffPrompt + `\n\n本次切换说明（不是执行新任务的授权）：${text(prompt, '切换说明', 128 * 1024)}`,
           imagePaths: [], readOnly: true, ...(target.effort ? { effort: target.effort } : {}), signal: linked, onProgress: () => {}, dispatchId: `agent-switch-summary:${target.id}` });
         linked.throwIfAborted();
         const contextSeed = handoffs.finish(target, channelId, result.text);
@@ -689,7 +692,7 @@ export class ControllerRuntime {
   async initializeWorkspace(turn: AgentTurn): Promise<unknown> {
     const handoffs = new SessionHandoffs(this.config.dataDir);
     if (!handoffs.get(turn.conversation, this.origin(turn).channelId)) return this.initializeDocuments(turn);
-    return this.coalescedDispatch(turn, 'bridge_start_worker', { title: '工作区上下文', cwd: this.config.contextWorkspace ?? this.config.workspace, prompt: workspacePrompt + handoffs.prompt(turn.conversation, this.origin(turn).channelId), imagePaths: [] }, undefined, true);
+    return this.coalescedDispatch(turn, 'bridge_start_worker', { title: '工作区上下文', cwd: this.config.contextWorkspace ?? this.config.workspace, prompt: handoffs.prompt(turn.conversation, this.origin(turn).channelId), imagePaths: [] }, undefined, true);
   }
   async invoke(turn: AgentTurn, name: string, input: unknown, callId?: string): Promise<unknown> {
     return this.coalescedDispatch(turn, name, input, callId);
@@ -713,7 +716,7 @@ export class ControllerRuntime {
   private async dispatch(turn: AgentTurn, name: string, input: unknown, callId?: string, workspaceInitialization = false): Promise<unknown> {
     if (this.closed || this.stopping) throw new Error('主控执行服务正在关闭');
     if (!tools.has(name) && name !== 'bridge_reply_executor_message') throw new Error('未知桥调度工具');
-    if (this.isDraining() && ['bridge_start_worker', 'bridge_continue_worker', 'bridge_schedule_worker', 'bridge_schedule_controller', 'bridge_schedule_message', 'bridge_update_schedule', 'bridge_adopt_native_session'].includes(name)) throw new Error('桥正在安全重启，已暂停新派发；请在恢复后继续。');
+    if (this.isDraining() && ['bridge_register_watch', 'bridge_start_worker', 'bridge_continue_worker', 'bridge_schedule_worker', 'bridge_schedule_controller', 'bridge_schedule_message', 'bridge_update_schedule', 'bridge_adopt_native_session'].includes(name)) throw new Error('桥正在安全重启，已暂停新派发；请在恢复后继续。');
     const contextOrigin = this.origin(turn);
     await this.start();
     this.origin(turn);
@@ -744,6 +747,13 @@ export class ControllerRuntime {
         }
         return previous;
       }
+    }
+    if (watchNames.includes(name)) {
+      return this.store.transaction(() => {
+        const result = this.watches.invoke(name, input, origin);
+        if (key) this.store.saveCall(key, fingerprint, result);
+        return result;
+      });
     }
     if (name === 'bridge_list_native_sessions' || name === 'bridge_read_native_session') {
       const args = object(input, name === 'bridge_list_native_sessions'
@@ -1000,13 +1010,13 @@ export class ControllerRuntime {
       if (args.includeFinished !== undefined && typeof args.includeFinished !== 'boolean') throw new Error('includeFinished 必须是布尔值');
       const id = args.scheduleId === undefined ? undefined : text(args.scheduleId, 'scheduleId', 256);
       const value = id ? this.store.getSchedule(id) : null;
-      if (id && (!value || !this.scheduleScope(value, origin))) throw new Error('计划不属于当前 Bot、用户或聊天入口');
+      if (id && (!value || value.watchId || !this.scheduleScope(value, origin))) throw new Error('计划不属于当前 Bot、用户或聊天入口');
       const limit = args.limit ?? 20, offset = args.offset ?? 0;
       if (!Number.isSafeInteger(limit) || Number(limit) < 1 || Number(limit) > 100 || !Number.isSafeInteger(offset) || Number(offset) < 0) throw new Error('计划分页参数无效');
       let result: unknown;
       this.store.transaction(() => {
         if (name === 'bridge_list_schedules') {
-          const all = this.store.schedules().filter(value => this.scheduleScope(value, origin)
+          const all = this.store.schedules().filter(value => !value.watchId && this.scheduleScope(value, origin)
             && (args.includeFinished || ['pending', 'dispatching', 'running'].includes(value.status) || value.kind === 'message' && ['uncertain', 'failed'].includes(value.status)));
           result = { schedules: value ? [this.scheduleView(value, true)] : all.slice(Number(offset), Number(offset) + Number(limit)).map(value => this.scheduleView(value)),
             total: value ? 1 : all.length, nextOffset: !value && all.length > Number(offset) + Number(limit) ? Number(offset) + Number(limit) : null };
@@ -1298,7 +1308,7 @@ export class ControllerRuntime {
       const communication = !worker.nativeId && !['workspace-context', 'housekeeper'].includes(job.origin.purpose ?? '')
         ? harnessText('worker.controller_messages', { worker_id: worker.id,
           readme: worker.target?.remoteRoot ? worker.target.remoteRoot + '/README.md' : projectRoot + '/executor/README.md' }) : '';
-      const turn: WorkerTurn = { conversation, text: communication + (job.origin.purpose === 'housekeeper' ? '' : job.origin.purpose === 'workspace-context' ? workspaceWorkerInstruction : (!worker.nativeId ? workerInstruction : '')
+      const turn: WorkerTurn = { conversation, text: communication + (['housekeeper', 'workspace-context'].includes(job.origin.purpose ?? '') ? '' : (!worker.nativeId ? workerInstruction : '')
           + (worker.target?.transport === 'ssh' ? (!worker.nativeId && worker.target.remoteRoot ? harnessText('worker.remote_output_guidance', { remote_root: worker.target.remoteRoot }) : '') : workspaceOutputGuidance(this.config.contextWorkspace ?? this.config.workspace))) + (!worker.nativeId && !['housekeeper', 'workspace-context'].includes(job.origin.purpose ?? '') ? harnessText('worker.concise_delivery') : '') + recovery + job.prompt, imagePaths: job.imagePaths,
         ...(worker.effort ? { effort: worker.effort } : {}), ...(job.origin.purpose === 'housekeeper' ? { readOnly: true } : {}), signal: state.abort.signal, onProgress: () => {}, acceptSupplements: true, dispatchId: job.id, recovering: state.recovering === true,
         onReady: () => { state.ready = true; this.pumpSupplements(workerId, state); },
@@ -1344,9 +1354,8 @@ export class ControllerRuntime {
             // The durable claim above prevents restart/recovery from replaying an unknown repair.
             const repair: WorkerTurn = { ...prepared, conversation: { ...prepared.conversation, nativeId: result.nativeId },
               recovering: false, acceptSupplements: false, imagePaths: [], dispatchId: job.id + ':summary-repair',
-              text: workspaceWorkerInstruction + harnessText('worker.initialization_repair_failed', { error: error.message })
-                + harnessText('worker.continuation_repair')
-                + handoffs.prompt(owner, job.origin.channelId) };
+              text: [harnessText('worker.initialization_repair_failed', { error: error.message }),
+                harnessText('worker.continuation_repair'), handoffs.prompt(owner, job.origin.channelId)].join('\n\n') };
             if (canRepair()) {
               state.ready = false;
               result = await adapter.run(repair);
@@ -1557,6 +1566,8 @@ export class ControllerRuntime {
     const workers = this.store.workers(conversationId);
     // Pause the old controller before awaiting reset. Pending Bot alarms are adopted only after the new controller is ready.
     if (preservePending) this.store.pauseConversation(conversationId);
+    else this.watches.cancelFor(origin => origin.conversationId === conversationId ||
+      this.callbacks.currentScheduleConversation?.(origin.userId)?.id === conversationId);
     for (const plan of this.store.schedules()) if ((plan.origin.conversationId === conversationId || !preservePending && this.callbacks.currentScheduleConversation?.(plan.origin.userId)?.id === conversationId)
       && ['pending', 'dispatching'].includes(plan.status) && !(preservePending && plan.status === 'pending')) {
       plan.status = 'cancelled'; plan.updatedAt = this.timestamp(); this.store.saveSchedule(plan);
@@ -1740,8 +1751,9 @@ export class ControllerRuntime {
       this.nextMessagePoll = this.now() + 10_000;
       this.messagePoll = this.messenger.poll().catch(error => this.error(error)).finally(() => { this.messagePoll = undefined; });
     }
+    this.watches.poll();
     await this.observeStalls();
-    for (const candidate of this.store.schedules()) {
+    for (const candidate of this.store.dispatchableSchedules()) {
       const plan = this.store.getSchedule(candidate.id)!;
       if (plan.status === 'pending' && this.callbacks.currentScheduleConversation) {
         const target = this.callbacks.currentScheduleConversation(plan.origin.userId);
@@ -1783,11 +1795,11 @@ export class ControllerRuntime {
         const created = this.registry.createContext(plan.origin);
         try {
           const context = JSON.parse(readFileSync(created.contextPath, 'utf8')) as TaskContextFile;
-          taskId = this.registry.register(context, `定时自唤醒 · ${plan.title}`, plan.id).taskId;
+          taskId = this.registry.register(context, `${plan.watchId ? '条件监听' : '定时自唤醒'} · ${plan.title}`, plan.id).taskId;
           plan.status = 'dispatching'; plan.taskId = taskId; plan.updatedAt = this.timestamp(); this.store.saveSchedule(plan);
         } finally { this.registry.closeContext(created.contextId); }
       }
-      const changed = this.registry.acceptObservedResult(taskId, 'completed', `这是主控此前登记的自唤醒计划。\nscheduleId: ${plan.id}\n计划时间: ${plan.dueAt}\n原用户消息: ${plan.origin.originMessageId}\n唤醒提示: ${plan.text}`, plan.text);
+      const changed = this.registry.acceptObservedResult(taskId, 'completed', plan.watchId ? plan.text : `这是主控此前登记的自唤醒计划。\nscheduleId: ${plan.id}\n计划时间: ${plan.dueAt}\n原用户消息: ${plan.origin.originMessageId}\n唤醒提示: ${plan.text}`, plan.text);
       plan.status = 'triggered'; plan.updatedAt = this.timestamp(); this.store.saveSchedule(plan);
       // register + complete are synchronous: a sleeping alarm never appears as a running agent.
       if (changed) await this.notify(taskId);
@@ -1807,6 +1819,7 @@ export class ControllerRuntime {
       for (const result of results) if (result.status === 'rejected') errors.push(result.reason);
     }));
     await this.polling;
+    await this.watches.close();
     await Promise.allSettled([...this.messageDeliveries]);
     await Promise.allSettled([...this.feedbackPublications.values()]);
     await this.messagePoll;

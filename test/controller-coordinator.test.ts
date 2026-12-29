@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ControllerCoordinator, createControllerCoordinationState, type ControllerDecisionPort } from '../src/controller/coordinator.js';
+import { ControllerImageResult } from '../src/controller/image-content.js';
 import { ControllerContextRenderer } from '../src/controller/context.js';
 import { deferred } from '../src/agents/process.js';
 import type { AgentTurn } from '../src/types.js';
@@ -99,4 +100,65 @@ test('channel-less finish waits admitted management before completing its decisi
   const finishing = coordinator.finish(active, port());
   await new Promise<void>(resolve => setImmediate(resolve)); assert.equal(active.completed.settled, false);
   pending.resolve({ workers: [] }); await call; await finishing; assert.equal(active.completed.settled, true);
+});
+
+test('controller budget reminds at 12, admits 48, rejects excess work without sealing and delivers FINAL', async () => {
+  let calls = 0, published = 0;
+  const coordinator = new ControllerCoordinator({ invokeTool: async () => ({ seq: ++calls }) });
+  const active = createControllerCoordinationState(turn({ onPublicMessage: async () => { published++; } }));
+  await coordinator.invoke(active, 'bridge_help', {}, 'help');
+  const check = (i: number) => coordinator.invoke(active, 'bridge_call', { command: 'bridge_list_workers', arguments: {} }, String(i));
+  for (let i = 1; i <= 47; i++) {
+    const result = await check(i) as { seq: number; bridgeNotice?: string };
+    assert.equal(result.seq, i);
+    if (i === 12) { assert.match(result.bridgeNotice!, /12/); assert.deepEqual(await check(i), result); }
+    else assert.equal(result.bridgeNotice, undefined);
+  }
+  const [last, blocked] = await Promise.all([check(48), check(49)]) as any[];
+  assert.equal(last.seq, 48); assert.match(last.bridgeNotice, /48/);
+  assert.equal(blocked.performed, false); assert.equal(blocked.toolLimitReached, true);
+  const dispatch = await coordinator.invoke(active, 'bridge_start_worker', { prompt: 'do not run' }, 'excess');
+  assert.deepEqual(dispatch, blocked);
+  assert.equal(calls, 48); assert.equal(active.toolCalls, 48); assert.equal(active.completed.settled, false);
+  assert.deepEqual(await coordinator.invoke(active, 'bridge_send_message', { targetId: 'private', text: 'progress', finish: false }, 'extra'), blocked);
+  await coordinator.invoke(active, 'bridge_send_message', { targetId: 'private', text: 'done' }, 'final');
+  assert.equal(await coordinator.finish(active, port()), 'completed'); assert.equal(published, 1);
+});
+
+test('repeated calls warn once on the third unchanged receipt, ignoring transport retries and changed results', async () => {
+  let value = 'first';
+  const coordinator = new ControllerCoordinator({ invokeTool: async () => value });
+  const active = createControllerCoordinationState(turn());
+  const read = (id: string, path = 'x') => coordinator.invoke(active, 'bridge_read_file', { path }, id);
+  for (const id of ['1', '1', '2']) assert.equal(await read(id), 'first');
+  value = 'next';
+  assert.equal(await read('3'), 'next');
+  assert.equal(await read('4', 'y'), 'next');
+  assert.equal(await read('5'), 'next');
+  assert.equal(await read('6'), 'next');
+  assert.match(String(await read('7')), /^next\n.*连续三次/);
+  assert.equal(await read('8'), 'next');
+  assert.equal(active.toolCalls, 8);
+});
+
+test('budget preserves image receipts and permits channel-less silence at the limit', async () => {
+  const image = new ControllerImageResult({ sha256: 'image' }, 'png');
+  const coordinator = new ControllerCoordinator({ maxToolCalls: 1, invokeTool: async () => image });
+  const active = createControllerCoordinationState(turn({ deliveryRequirement: 'none' }));
+  const result = await coordinator.invoke(active, 'bridge_read_file', { path: 'photo' }, 'read');
+  assert.ok(result instanceof ControllerImageResult);
+  assert.equal(result.data, image.data); assert.ok(result.metadata.bridgeNotice); assert.equal(image.metadata.bridgeNotice, undefined);
+  assert.deepEqual(await coordinator.invoke(active, 'bridge_silent', {}, 'stop'), { silent: true });
+  assert.equal(await coordinator.finish(active, port()), 'completed');
+});
+
+test('repeated tool errors retain failure status and a failed last call leaves final reply available', async () => {
+  const coordinator = new ControllerCoordinator({ maxToolCalls: 4, invokeTool: async () => { throw new Error('missing'); } });
+  const active = createControllerCoordinationState(turn({ onPublicMessage: async () => {} }));
+  const check = (id: string) => coordinator.invoke(active, 'bridge_list_workers', {}, id);
+  for (const id of ['1', '2']) await assert.rejects(check(id), /^Error: missing$/);
+  await assert.rejects(check('3'), /missing\n.*连续三次/);
+  await assert.rejects(check('4'), /missing\n.*用完 4 次/);
+  await coordinator.invoke(active, 'bridge_send_user', { text: 'pending' }, 'final');
+  assert.equal(await coordinator.finish(active, port()), 'completed');
 });

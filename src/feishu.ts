@@ -19,6 +19,7 @@ import { deliveryDiagnostic, errorEvidence, FeishuRequestError, type DeliveryDia
 
 import { copyForwarded, renderForwarded, type ForwardedContent } from './forwarded.js';
 import { receiveIncomingFiles, incomingImage, type IncomingFile } from './incoming-files.js';
+import { readFeishuCard } from './feishu-card.js';
 import { readFeishuForwarded } from './feishu-forward.js';
 
 type Json = Record<string, any>;
@@ -153,7 +154,8 @@ export class FeishuTransport {
   }
   private normalize(message: Json, user: string): IncomingDM {
     const type = message.message_type ?? message.msg_type;
-    const content = type === 'merge_forward' ? {} : JSON.parse(String(message.content ?? message.body?.content ?? '{}')) as Json;
+    const raw = message.content ?? message.body?.content ?? '{}';
+    const content = type === 'merge_forward' || type === 'interactive' ? {} : JSON.parse(String(raw)) as Json;
     let forwarded: ForwardedContent | undefined;
     const attachments: DiscordAttachment[] = [];
     const image = (key: string) => attachments.push({ id: key, filename: 'image', url: '', size: 0,
@@ -168,6 +170,13 @@ export class FeishuTransport {
         if (node.tag === 'a') return `[${node.text ?? node.href}](${node.href})`;
         return node.tag === 'text' || node.tag === 'md' ? String(node.text ?? '') : '';
       }).join(''))].filter(Boolean).join('\n');
+    } else if (type === 'interactive') {
+      const card = readFeishuCard(raw);
+      // 保持卡片内容为引用资料，不能把开头的斜杠当成用户命令。
+      text = ['[飞书卡片]', card.text].filter(Boolean).join('\n');
+      const limit = Math.min(10, this.config.incomingAttachmentLimits?.maxAttachments ?? 10);
+      for (const key of card.imageKeys.slice(0, limit)) image(key);
+      if (card.imageKeys.length > limit) text += '\n[卡片图片超过接收上限，已省略部分图片]';
     } else if (type === 'merge_forward') forwarded = { status: 'pending', messageId: message.message_id, messages: [], notes: [] };
     else attachments.push({ id: String(content.file_key ?? ''), filename: String(content.file_name ?? type ?? 'attachment'),
       url: '', size: 0, content_type: 'application/octet-stream', resourceKey: String(content.file_key ?? ''), messageId: message.message_id });
@@ -345,18 +354,10 @@ export class FeishuTransport {
           for (const child of forwarded.messages) for (const file of child.attachments) attachment(file.id, file.filename, file.content_type); }
       }
       else if (type === 'interactive') {
-        const parts: string[] = []; let visited = 0;
-        const collect = (value: unknown, depth = 0): void => {
-          if (depth > 12 || visited++ > 500) { truncated = true; return; }
-          if (Array.isArray(value)) { for (const child of value) collect(child, depth + 1); return; }
-          if (!value || typeof value !== 'object') return;
-          const node = value as Json;
-          if (typeof node.content === 'string') parts.push(node.content);
-          if (typeof node.text === 'string') parts.push(node.text);
-          if (typeof node.title === 'string') parts.push(node.title);
-          for (const key of ['title', 'header', 'body', 'elements', 'fields', 'text', 'content', 'columns']) if (node[key] && typeof node[key] === 'object') collect(node[key], depth + 1);
-        };
-        collect(content); text = parts.join('\n'); if (!text) { text = '[卡片消息：当前接口未提取正文]'; truncated = true; }
+        const card = readFeishuCard(content);
+        text = card.text;
+        truncated ||= card.truncated;
+        for (const key of card.imageKeys) attachment(key, 'image', 'image/unknown');
       }
       else if (type === 'post') {
         const post = content.content ? content : content.zh_cn ?? content.en_us ?? {};
@@ -375,11 +376,34 @@ export class FeishuTransport {
     }
     return historyPage(spaceId, options, [...messages.values()], data.has_more, data.page_token, ['飞书接口实际可见记录；ID 仅属于当前应用命名空间，不可跨应用互换。', '按创建时间倒序；删除、权限或接口保留范围可能造成缺口，不声称完整历史。', ...(data.items.some((item: Json) => (item.msg_type ?? item.message_type) === 'interactive') ? ['卡片正文仅为飞书接口可见投影，可能是兼容提示，不保证原卡完整；不得根据提示编造原文。'] : [])]);
   }
+  // Recovery may resume after a long synchronous scan with a stale pooled connection.
+  // Only repeat the same history GET. Never advance the cursor on a failed page.
+  private async readDMPage(path: string): Promise<Json> {
+    for (let attempt = 0; ; attempt++) {
+      try { return await this.api(path); }
+      catch (error) {
+        if (this.closed || !(error instanceof FeishuRequestError)) throw error;
+        const { httpStatus, cause } = error.diagnostic;
+        const disconnected = httpStatus === undefined && (error.retryable || cause?.some(item => item.name === 'TimeoutError'));
+        if (disconnected && attempt === 0) {
+          this.log('FEISHU_DM_HISTORY_RETRY ' + errorEvidence(error));
+          await new Promise(resolve => setTimeout(resolve, 250));
+          if (this.closed) throw error;
+          continue;
+        }
+        this.log('FEISHU_DM_HISTORY_FAILED ' + errorEvidence(error));
+        if (disconnected || temporaryHttpStatus(httpStatus)) {
+          throw new BotConnectionError('飞书私聊历史读取暂时失败。', { cause: error });
+        }
+        throw error;
+      }
+    }
+  }
   async readDMHistory(channelId: string, options: DMHistoryOptions = {}): Promise<DMHistoryPage> {
     const params = new URLSearchParams({ container_id_type: 'chat', container_id: channelId, page_size: String(Math.min(options.limit ?? 50, 50)), sort_type: 'ByCreateTimeDesc' });
     if (options.since) params.set('start_time', String(Math.max(0, Math.floor(Number(options.since.split('|')[1]) / 1000) - 1)));
     if (options.pageToken) params.set('page_token', options.pageToken);
-    const data = await this.api(`/im/v1/messages?${params}`);
+    const data = await this.readDMPage(`/im/v1/messages?${params}`);
     const items: Json[] = data.items ?? []; const ids: string[] = [], messages: IncomingDM[] = [];
     for (const item of items) {
       ids.push(this.messageId(item));

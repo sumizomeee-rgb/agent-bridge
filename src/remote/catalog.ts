@@ -144,9 +144,9 @@ export class TargetCatalogService {
           service.bindRunOwnership({ agent, profile: 'default', nativeId }, turn.conversation.userId, turn.conversation.id); turn.onNativeId?.(nativeId);
         } });
       },
-      interrupt: id => adapter.interrupt(id), close: () => adapter.close(),
+      interrupt: adapter.interrupt.bind(adapter), close: () => adapter.close(),
       ...(adapter.steer ? { steer: (id, message) => adapter.steer!(id, message) } : {}),
-      ...(adapter.confirmStopped ? { confirmStopped: id => adapter.confirmStopped!(id) } : {}),
+      ...(adapter.confirmStopped ? { confirmStopped: adapter.confirmStopped.bind(adapter) } : {}),
       ...(adapter.getModelInfo ? { getModelInfo: (cwd, context) => adapter.getModelInfo!(cwd, context) } : {}),
       ...(adapter.preparePreset ? { preparePreset: (workerId, nativeId) => adapter.preparePreset!(workerId, nativeId) } : {}),
     };

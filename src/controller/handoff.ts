@@ -167,8 +167,8 @@ export class SessionHandoffs {
     const value = this.get(owner, channelId); if (!value) return '';
     const path = this.file(owner.id, 'source.json');
     if (hash(readFileSync(path, 'utf8')) !== value.snapshotHash) throw new Error('旧会话快照已改变，拒绝初始化不可信交接。');
-    return harnessText('worker.handoff_request', { mode: harnessText(value.mode === 'agent-switch' ? 'worker.handoff_mode.switch' : 'worker.handoff_mode.continue'),
-      source_path: path, ownership: harnessText(value.mode === 'agent-switch' ? 'worker.handoff_ownership.switch' : 'worker.handoff_ownership.continue') });
+    const prompt = harnessText('worker.handoff_request', { source_path: path });
+    return value.mode === 'agent-switch' ? prompt + '\n\n' + harnessText('worker.handoff_ownership.switch') : prompt;
   }
   /** Pure validation: no manifest or summary write before a complete, trustworthy result exists. */
   validate(owner: Owner, channelId: string, raw: string): { manifest: HandoffManifest; summary: string; evidence: string } | null {

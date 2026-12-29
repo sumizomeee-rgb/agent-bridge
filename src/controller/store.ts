@@ -1,5 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { WatchRegistry } from './watches/registry.js';
 import { DatabaseSync } from 'node:sqlite';
 import { rebindTaskOrigin } from '../tasks.js';
 import type { Conversation } from '../types.js';
@@ -24,6 +25,7 @@ function schedule(row: Row): ControllerSchedule {
 /** Separate durable execution queue; no Discord credentials or image bytes are stored here. */
 export class ControllerStore {
   readonly path: string;
+  readonly watches: WatchRegistry;
   private readonly db: DatabaseSync;
   constructor(dataDir: string) {
     mkdirSync(dataDir, { recursive: true });
@@ -44,6 +46,7 @@ export class ControllerStore {
       CREATE TABLE IF NOT EXISTS controller_paused_parents (id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS controller_parent_rebindings (source_id TEXT PRIMARY KEY, target_json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS controller_calls (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result_json TEXT NOT NULL);`);
+    this.watches = new WatchRegistry(this.db);
     // Convert the former wake-only table once, then retire it. There is no old API or dual write path.
     if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='controller_wakes'").get()) {
       this.transaction(() => {
@@ -90,6 +93,10 @@ export class ControllerStore {
       }
       for (const value of this.supplements()) if (value.origin.conversationId === source.id) {
         value.origin = rebindTaskOrigin(value.origin, source, target); this.saveSupplement(value);
+      }
+      for (const value of this.watches.list()) if (value.origin.conversationId === source.id) {
+        value.origin = rebindTaskOrigin(value.origin, source, target);
+        this.watches.save(value);
       }
       for (const value of this.schedules()) if (value.origin.conversationId === source.id) {
         value.origin = rebindTaskOrigin(value.origin, source, target);
@@ -221,6 +228,9 @@ export class ControllerStore {
   }
   getSchedule(id: string): ControllerSchedule | null {
     const row = this.db.prepare('SELECT * FROM controller_schedules WHERE id=?').get(id); return row ? schedule(row) : null;
+  }
+  dispatchableSchedules(): ControllerSchedule[] {
+    return this.db.prepare("SELECT * FROM controller_schedules WHERE status IN ('pending','dispatching') ORDER BY due_at,rowid").all().map(schedule);
   }
   schedules(): ControllerSchedule[] {
     return this.db.prepare('SELECT * FROM controller_schedules ORDER BY due_at,rowid').all().map(schedule);

@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { TaskRegistry, TaskService, signTaskCompletion, type TaskContextFile, type TaskTicket } from '../src/tasks.js';
 
 function fixture() {
@@ -75,6 +76,48 @@ test('stop disables parent wake without claiming to terminate remote work; a lat
     assert.equal(event.wakeAllowed, false); assert.equal(event.status, 'failed');
     assert.equal(registry.activeCount('parent-A'), 0);
   } finally { registry.close(); }
+});
+
+test('reset closes the selected parent only, retaining late results and executor messages', () => {
+  const { dir, registry, context, registered } = fixture();
+  try {
+    const origin = registry.getContextOrigin(context);
+    const make = (conversationId: string, purpose?: 'executor-message' | 'schedule') => {
+      const created = registry.createContext({ ...origin, conversationId, purpose });
+      const ctx = JSON.parse(readFileSync(created.contextPath, 'utf8')) as TaskContextFile;
+      return { ctx, id: registry.register(ctx, 'task').taskId };
+    };
+    const other = make('parent-B'), message = make('parent-A', 'executor-message');
+    const closed = make('parent-A', 'schedule');
+    const second = registry.register(context, 'second').taskId;
+    registry.closeContext(closed.ctx.contextId);
+    registry.cancelConversation('parent-A');
+    registry.cancelConversation('parent-A');
+    for (const id of [registered.taskId, second, closed.id]) {
+      assert.equal(registry.getTask(id)!.wakeAllowed, false);
+      assert.equal(registry.acceptObservedResult(id, 'completed', 'late result'), true);
+    }
+    for (const { ctx, id } of [other, message]) {
+      assert.equal(registry.getTask(id)!.wakeAllowed, true);
+      assert.doesNotThrow(() => registry.register(ctx, 'still open'));
+    }
+    assert.throws(() => registry.register(context, 'late'), /本轮已结束/);
+    assert.equal(readFileSync(registered.ticketPath, 'utf8').includes(registered.taskId), true);
+  } finally { registry.close(); }
+});
+
+test('context close and wake cancellation roll back together on a failed update', () => {
+  const { dir, registry, context, registered } = fixture();
+  const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  try {
+    db.exec("CREATE TRIGGER fail_close BEFORE UPDATE OF open ON task_contexts BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+    assert.throws(() => registry.cancelConversation('parent-A'), /test failure/);
+    assert.equal(registry.getTask(registered.taskId)!.wakeAllowed, true);
+    assert.doesNotThrow(() => registry.register(context, 'still open'));
+    db.exec('DROP TRIGGER fail_close');
+    registry.cancelConversation('parent-A');
+    assert.equal(registry.getTask(registered.taskId)!.wakeAllowed, false);
+  } finally { db.close(); registry.close(); }
 });
 
 test('watching waits for a nonempty valid exit marker and result, truncates output, and reports count changes', async () => {

@@ -52,6 +52,7 @@ export interface ControllerSupplement {
   feedbackPending?: boolean;
 }
 export interface ControllerSchedule {
+  watchId?: string;
   id: string; origin: TaskOrigin; dueAt: string; title: string; text: string;
   kind: 'controller' | 'worker' | 'message';
   status: 'pending' | 'dispatching' | 'running' | 'triggered' | 'completed' | 'failed' | 'cancelled' | 'uncertain';

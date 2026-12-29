@@ -54,10 +54,12 @@ test('Agent切换只读摘要使用目标后端模型与独立上下文目录，
   const handoffs = new SessionHandoffs(f.root);
   handoffs.prepare(f.source, f.target, 'dm-original', [{ role: 'user', text: '最新目标', at: '2026-10-01' }], [], 'agent-switch');
   const before = structuredClone(f.source);
-  const result = await f.runtime.prepareAgentSwitch(f.source, f.target, 'dm-original', '切换并继续', new AbortController().signal);
+  const prompt = handoffs.prompt(f.target, 'dm-original');
+  const result = await f.runtime.prepareAgentSwitch(f.source, f.target, 'dm-original', prompt, new AbortController().signal);
   assert.match(result.contextSeed, /继续最新目标/); assert.match(result.contextSeed, /普通助手与定时计划保持原样/);
   assert.equal(f.codex.turns.length, 0); assert.equal(f.claude.turns.length, 1);
   const summary = f.claude.turns[0]!;
+  assert.equal(summary.text, prompt); assert.equal(summary.text.match(/source\.json/g)?.length, 1);
   assert.equal(summary.conversation.model, 'target-model'); assert.equal(summary.conversation.cwd, f.contextWorkspace);
   assert.notEqual(summary.conversation.id, f.target.id); assert.equal(summary.conversation.nativeId, null);
   assert.equal(summary.taskContextPath, undefined); assert.equal(summary.onPublicMessage, undefined);

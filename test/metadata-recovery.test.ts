@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { ClaudeAdapter } from '../src/agents/claude.js';
 import { CodexAdapter } from '../src/agents/codex.js';
 import { MetadataProbeError } from '../src/agents/metadata.js';
@@ -31,11 +31,14 @@ class Probe {
     exitCode: this.lateExit ? 0 : null, signalCode: null, taskkillAttempted: false, taskkillExitCode: null, durationMs: 1, phaseMs: {}, completion: this.stopped ? 'tree-stop' : 'unconfirmed' }; }
   async stop() { if (this.stopFails) throw new AgentProcessStopError(19, undefined, undefined, this.stopEvidence); this.stopped = true; }
 }
+const home = mkdtempSync(join(tmpdir(), 'bridge-metadata-home-'));
+after(() => rmSync(home, { recursive: true, force: true }));
+const env = { USERPROFILE: home, CODEX_HOME: join(home, '.codex'), CLAUDE_CONFIG_DIR: join(home, '.claude') };
 for (const backend of ['codex', 'claude'] as const) {
   test(`${backend} independent concurrent metadata probes never retire another in-flight probe`, async () => {
     const probes: Probe[] = [], make = () => { const p = new Probe(); p.held = true; probes.push(p); return p; };
     const command = { command: 'never-spawn', args: [] };
-    const adapter = backend === 'codex' ? new CodexAdapter(command, {}, make) : new ClaudeAdapter(command, {}, undefined, make);
+    const adapter = backend === 'codex' ? new CodexAdapter(command, env, make) : new ClaudeAdapter(command, env, undefined, make);
     try {
       const first = adapter.getModelInfo('.'), second = adapter.getModelInfo('.');
       assert.equal(probes.length, 2); assert(probes.every(p => !p.stopped));
@@ -47,7 +50,7 @@ for (const backend of ['codex', 'claude'] as const) {
     const probes: Probe[] = [], primary = new Error('initial metadata timeout Bearer fixture-private-value');
     const make = () => { const p = new Probe(); if (!probes.length) { p.fail = primary; p.stopFails = true; } probes.push(p); return p; };
     const command = { command: 'never-spawn', args: [] };
-    const adapter = backend === 'codex' ? new CodexAdapter(command, {}, make) : new ClaudeAdapter(command, {}, undefined, make);
+    const adapter = backend === 'codex' ? new CodexAdapter(command, env, make) : new ClaudeAdapter(command, env, undefined, make);
     try {
       await assert.rejects(adapter.getModelInfo('.'), error => {
         assert(error instanceof MetadataProbeError); assert.equal(error.cause, primary); assert.equal(error.processStopped, false);
@@ -63,7 +66,7 @@ for (const backend of ['codex', 'claude'] as const) {
   test(`${backend} failed metadata with confirmed retirement is explicitly safe to retry, while successful generation is never involved`, async () => {
     const primary = new Error('initialization timeout'), p = new Probe(); p.fail = primary;
     const command = { command: 'never-spawn', args: [] };
-    const adapter = backend === 'codex' ? new CodexAdapter(command, {}, () => p) : new ClaudeAdapter(command, {}, undefined, () => p);
+    const adapter = backend === 'codex' ? new CodexAdapter(command, env, () => p) : new ClaudeAdapter(command, env, undefined, () => p);
     try { await assert.rejects(adapter.getModelInfo('.'), e => e instanceof MetadataProbeError && e.cause === primary && e.processStopped); }
     finally { await adapter.close(); }
   });

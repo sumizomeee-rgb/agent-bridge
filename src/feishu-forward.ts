@@ -1,3 +1,4 @@
+import { readFeishuCard } from './feishu-card.js';
 import { copyForwarded, FORWARD_LIMITS, type ForwardedContent, type ForwardedItem } from './forwarded.js';
 import type { DiscordAttachment } from './types.js';
 
@@ -25,16 +26,10 @@ function body(item: Json, depth: number, notes: string[], resourceMessageId: str
       return typeof node.text === 'string' ? node.text : '';
     }).join('') : '')].filter(Boolean).join('\n');
   } else if (type === 'interactive') {
-    const parts: string[] = []; let visited = 0;
-    const collect = (value: unknown, level = 0): void => {
-      if (level > 12 || visited++ > 500) { notes.push('转发卡片内容超过解析上限。'); return; }
-      if (Array.isArray(value)) { if (value.length > 100) notes.push('转发卡片内容超过解析上限。'); for (const child of value.slice(0, 100)) collect(child, level + 1); return; }
-      if (!record(value)) return;
-      for (const key of ['content', 'text', 'title']) if (typeof value[key] === 'string') parts.push(value[key]);
-      for (const key of ['title', 'header', 'body', 'elements', 'fields', 'text', 'content', 'columns']) if (typeof value[key] === 'object') collect(value[key], level + 1);
-    };
-    collect(content); text = parts.join('\n') || '[转发卡片：接口未提供可读正文]';
-    notes.push('转发卡片仅为接口可见的文字投影，不保证包含原卡全部内容。');
+    const card = readFeishuCard(content);
+    text = card.text;
+    for (const key of card.imageKeys) image(key);
+    notes.push('转发卡片仅包含飞书接口可见内容，不保证原卡完整。');
   } else if (type === 'merge_forward') text = '[嵌套合并转发]';
   else if (typeof content.file_key === 'string') attachments.push({ id: content.file_key, filename: String(content.file_name ?? type ?? 'file'), url: '', size: 0, content_type: 'application/octet-stream', resourceKey: content.file_key, messageId: resourceMessageId });
   else { text = `[${String(type ?? 'unknown').slice(0, 64)}：当前未提取正文]`; notes.push('部分转发消息类型尚未支持，未补写内容。'); }

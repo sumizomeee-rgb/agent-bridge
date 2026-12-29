@@ -52,7 +52,7 @@ export class ExternalControllerAdapter implements AgentAdapter {
   private snapshot(live:LiveDecision):void {
     const state=live.state;
     live.decision.turnFacts={source:state.turn.source,text:state.turn.text,input:state.turn.input,imagePaths:state.turn.imagePaths,chatScene:state.turn.chatScene};
-    live.decision.coordination={toolCalls:state.toolCalls,helpCalls:state.helpCalls,publicCalls:state.publicCalls,
+    live.decision.coordination={toolCalls:state.toolCalls,helpCalls:state.helpCalls,publicCalls:state.publicCalls,lastTool:state.lastTool,
       silent:state.silent,restartAccepted:state.restartAccepted,sealed:state.sealed,
       sceneRefreshPending:state.sceneRefreshPending,sceneReassessmentStarted:state.sceneReassessmentStarted,
       privateFinalCallId:state.privateFinalCallId,replyRecovery:state.replyRecovery,collaborationCompleted:state.collaborationCompleted};

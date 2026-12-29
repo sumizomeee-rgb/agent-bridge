@@ -11,7 +11,7 @@ import { renderHarnessReferences, harnessText } from '../src/harness.js';
 
 const project = fileURLToPath(new URL('../..', import.meta.url));
 const script = join(project, 'init-workspace.ps1');
-const templates = ['MEMORY.md', 'README.md', 'bridge-prompts.json', 'bridge-remote-agents/registry.json', 'bridge-remote-agents/example.json', 'bridge-agent-presets/registry.json', 'bridge-agent-presets/example.json', 'bridge-agent-presets/private/profiles.json', 'bridge-agent-presets/private/credentials.json', 'bridge-capabilities/registry.json', 'bridge-capabilities/example.json', 'bridge-chat-platforms/lark.md', 'bridge-chat-platforms/discord.md'];
+const templates = ['MEMORY.md', 'README.md', 'bridge-prompts.json', 'bridge-computers/registry.json', 'bridge-computers/example.json', 'bridge-agent-presets/registry.json', 'bridge-agent-presets/example.json', 'bridge-agent-presets/private/profiles.json', 'bridge-agent-presets/private/credentials.json', 'bridge-capabilities/registry.json', 'bridge-capabilities/example.json', 'bridge-registry/config.json', 'bridge-registry/controllers/README.md', 'bridge-registry/controllers/config.example.json', 'bridge-registry/channels/lark/README.md', 'bridge-registry/channels/lark/bots/README.md', 'bridge-registry/channels/discord/README.md', 'bridge-registry/channels/discord/bots/README.md', 'bridge-local/README.md'];
 const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const windowsOnly = { skip: process.platform !== 'win32' };
 
@@ -48,13 +48,14 @@ test('workspace initializer generates usable templates from another working dire
   try {
     const workspace = join(root, '上下文 空间', '新工作区[原样]');
     requireSuccess(run(workspace, root));
-    assert.deepEqual(readdirSync(workspace).sort(), [...new Set([...templates.map(file => file.split('/')[0]!), 'tmp'])].sort());
+    assert.deepEqual(readdirSync(workspace).sort(), [...new Set([...templates.map(file => file.split('/')[0]!), 'bridge-watches', 'tmp'])].sort());
     for (const file of templates) assert.deepEqual(readFileSync(join(workspace, file)), file === 'README.md'
       ? Buffer.from(renderHarnessReferences(readFileSync(join(project, 'workspace-template', file), 'utf8')))
       : readFileSync(join(project, 'workspace-template', file)));
-    assert.deepEqual(parseTargetRegistry(JSON.parse(readFileSync(join(workspace, 'bridge-remote-agents/registry.json'), 'utf8').replace(/^\uFEFF/, ''))), []);
+    assert.deepEqual(parseTargetRegistry(JSON.parse(readFileSync(join(workspace, 'bridge-computers/registry.json'), 'utf8').replace(/^\uFEFF/, ''))), []);
     assert.deepEqual(parseCapabilityRegistry(JSON.parse(readFileSync(join(workspace, 'bridge-capabilities/registry.json'), 'utf8'))), []);
     assert.deepEqual(readdirSync(join(workspace, 'tmp')), []);
+    assert.deepEqual(readdirSync(join(workspace, 'bridge-watches')), []);
     assert.equal(existsSync(join(workspace, '.local')), false);
     assert.ok(readFileSync(join(workspace, 'README.md'), 'utf8').trim());
     assert.deepEqual(JSON.parse(readFileSync(join(workspace, 'bridge-agent-presets/private/profiles.json'), 'utf8')), { version: 1, profiles: [] });
@@ -77,8 +78,8 @@ test('workspace initializer preserves edited files byte for byte and adds only m
     writeFileSync(join(workspace, 'private.txt'), 'existing unrelated context');
     mkdirSync(join(workspace, 'tmp'), { recursive: true });
     writeFileSync(join(workspace, 'tmp', 'keep.txt'), 'unfinished task evidence');
-    mkdirSync(join(workspace, 'bridge-chat-platforms'));
-    writeFileSync(join(workspace, 'bridge-chat-platforms', 'lark.md'), custom);
+    mkdirSync(join(workspace, 'bridge-registry', 'channels', 'lark'), { recursive: true });
+    writeFileSync(join(workspace, 'bridge-registry', 'channels', 'lark', 'README.md'), custom);
     const privateRoot = join(workspace, 'bridge-agent-presets', 'private'); mkdirSync(privateRoot, { recursive: true });
     const privateConfig = Buffer.from('{\r\n  "version": 1, "profiles": [], "note": "保留用户配置"\r\n}\r\n');
     const credentials = Buffer.from('{\r\n  "version": 1, "credentials": {"fixture": {"apiKey": "fixture-only"}}\r\n}\r\n');
@@ -90,7 +91,7 @@ test('workspace initializer preserves edited files byte for byte and adds only m
     requireSuccess(run(workspace, root));
     assert.deepEqual(readFileSync(join(workspace, 'README.md')), custom);
     assert.deepEqual(readFileSync(join(workspace, 'bridge-capabilities/registry.json')), capabilities);
-    assert.deepEqual(readFileSync(join(workspace, 'bridge-chat-platforms', 'lark.md')), custom);
+    assert.deepEqual(readFileSync(join(workspace, 'bridge-registry', 'channels', 'lark', 'README.md')), custom);
     assert.equal(readFileSync(join(workspace, 'tmp', 'keep.txt'), 'utf8'), 'unfinished task evidence');
     for (const [file, bytes] of before) assert.deepEqual(readFileSync(join(workspace, file)), bytes);
   } finally { cleanup(); }
@@ -118,7 +119,7 @@ test('workspace initializer relocates with its templates to a project path conta
     assert.deepEqual(readFileSync(join(workspace, 'README.md')), readFileSync(join(relocated, 'workspace-template', 'README.md')));
     assert.ok(readFileSync(join(workspace, 'README.md'), 'utf8').includes('{{include:bridge/tool-index}}'));
     assert.ok(!readFileSync(join(workspace, 'README.md'), 'utf8').includes('{{harness.'));
-    assert.deepEqual(parseTargetRegistry(JSON.parse(readFileSync(join(workspace, 'bridge-remote-agents/registry.json'), 'utf8').replace(/^\uFEFF/, ''))), []);
+    assert.deepEqual(parseTargetRegistry(JSON.parse(readFileSync(join(workspace, 'bridge-computers/registry.json'), 'utf8').replace(/^\uFEFF/, ''))), []);
   } finally { cleanup(); }
 });
 
@@ -141,12 +142,12 @@ test('workspace initializer rejects relative paths, drive/share roots and a file
 test('workspace initializer fails before copying templates when a destination filename is already a directory', windowsOnly, () => {
   const { root, cleanup } = fixture();
   try {
-    const workspace = join(root, 'collision'); mkdirSync(join(workspace, 'bridge-remote-agents/registry.json'), { recursive: true });
+    const workspace = join(root, 'collision'); mkdirSync(join(workspace, 'bridge-computers/registry.json'), { recursive: true });
     const result = run(workspace, root);
     assert.equal(result.error, undefined, result.error?.message);
     assert.notEqual(result.status, 0, result.stdout + result.stderr);
-    assert.deepEqual(readdirSync(workspace), ['bridge-remote-agents']);
-    assert.deepEqual(readdirSync(join(workspace, 'bridge-remote-agents')), ['registry.json']);
+    assert.deepEqual(readdirSync(workspace), ['bridge-computers']);
+    assert.deepEqual(readdirSync(join(workspace, 'bridge-computers')), ['registry.json']);
   } finally { cleanup(); }
 });
 
@@ -155,12 +156,12 @@ test('平台文档父路径被文件占用时，在复制任何模板前失败',
   const { root, cleanup } = fixture();
   try {
     const workspace = join(root, '平台目录碰撞'); mkdirSync(workspace);
-    writeFileSync(join(workspace, 'bridge-chat-platforms'), '用户已有文件');
+    writeFileSync(join(workspace, 'bridge-registry'), '用户已有文件');
     const result = run(workspace, root);
     assert.equal(result.error, undefined, result.error?.message);
     assert.notEqual(result.status, 0, result.stdout + result.stderr);
-    assert.deepEqual(readdirSync(workspace), ['bridge-chat-platforms']);
-    assert.equal(readFileSync(join(workspace, 'bridge-chat-platforms'), 'utf8'), '用户已有文件');
+    assert.deepEqual(readdirSync(workspace), ['bridge-registry']);
+    assert.equal(readFileSync(join(workspace, 'bridge-registry'), 'utf8'), '用户已有文件');
   } finally { cleanup(); }
 });
 
@@ -168,18 +169,18 @@ test('平台文档目标被目录占用时，不生成其他模板', windowsOnly
   const { root, cleanup } = fixture();
   try {
     const workspace = join(root, '平台文件碰撞');
-    mkdirSync(join(workspace, 'bridge-chat-platforms', 'lark.md'), { recursive: true });
+    mkdirSync(join(workspace, 'bridge-registry', 'channels', 'lark', 'README.md'), { recursive: true });
     const result = run(workspace, root);
     assert.equal(result.error, undefined, result.error?.message);
     assert.notEqual(result.status, 0, result.stdout + result.stderr);
-    assert.deepEqual(readdirSync(workspace), ['bridge-chat-platforms']);
-    assert.deepEqual(readdirSync(join(workspace, 'bridge-chat-platforms')), ['lark.md']);
+    assert.deepEqual(readdirSync(workspace), ['bridge-registry']);
+    assert.deepEqual(readdirSync(join(workspace, 'bridge-registry')), ['channels']);
   } finally { cleanup(); }
 });
 
 
 test('临时及交付目录路径被文件占用时提前失败，不生成部分骨架', windowsOnly, () => {
-  for (const collision of ['tmp']) {
+  for (const collision of ['tmp','bridge-watches']) {
     const { root, cleanup } = fixture();
     try {
       const workspace = join(root, '运行目录碰撞');
@@ -188,7 +189,7 @@ test('临时及交付目录路径被文件占用时提前失败，不生成部�
       const result = run(workspace, root);
       assert.equal(result.error, undefined, result.error?.message);
       assert.notEqual(result.status, 0, result.stdout + result.stderr);
-      assert.deepEqual(readdirSync(workspace), ['tmp']);
+      assert.deepEqual(readdirSync(workspace), [collision]);
       assert.equal(readFileSync(join(workspace, collision), 'utf8'), '用户文件');
     } finally { cleanup(); }
   }

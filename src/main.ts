@@ -1,3 +1,4 @@
+import { startNativeRuntimeUpdates } from './agents/native-session.js';
 import { appendFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { workspaceFile } from './workspace-layout.js';
@@ -118,6 +119,7 @@ try {
   deployments.registerOwnerMigration(owners);
   setRemoteDeploymentHook((target, cwd) => deployments!.ensure(target, cwd));
   deployments.start();
+  startNativeRuntimeUpdates(log);
   host = new HostRuntime(config, origin => Promise.resolve(restart.request(origin)), log);
   botStartup = new BotStartup(host, log, { onReady: () => { restart.ready(); reportHostAvailability(); } });
   restart = new RestartService(config.rootDataDir, {

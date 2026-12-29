@@ -4,7 +4,7 @@ import { ControllerCoordinator, createControllerCoordinationState, TurnSealedErr
 import { ControllerContextRenderer, controllerClock as bridgeClock, controllerImagePaths, currentImageManifest as imageManifest } from './context.js';
 import { claudeModelSettings, createEffortReporter, effortCapabilityForModel, isEffortLevel, normalizeEffortCapability, observedClaudeEffort, resolveDefaultModel, selectedEffort, validateEffort } from '../effort.js';
 import { controllerDocuments } from './documents.js';
-import { refreshControllerCodexLogin } from './codex-credentials.js';
+import { CodexLogin } from '../agents/codex-login.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, existsSync, mkdirSync, copyFileSync, writeFileSync, unlinkSync, renameSync, lstatSync, statSync, appendFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -80,6 +80,7 @@ interface ActiveTurn extends ControllerCoordinationState {
 }
 
 interface ControllerSession {
+  login?: CodexLogin;
   transport: RpcTransport;
   rpc: JsonRpcClient | null;
   nativeId: string | null;
@@ -218,7 +219,7 @@ export class NativeControllerAdapter implements AgentAdapter {
       return true;
     }
   }
-  private controllerHome(turn: AgentTurn): string {
+  private controllerHome(turn: AgentTurn, login?: CodexLogin): string {
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(turn.conversation.id)) throw new Error('主控会话标识不合法。');
     const home = resolve(this.options.dataDir, 'controller-homes', this.options.agent, turn.conversation.id);
     mkdirSync(home, { recursive: true });
@@ -226,8 +227,7 @@ export class NativeControllerAdapter implements AgentAdapter {
     if (this.options.agent === 'codex') {
       const sourceConfig = userFiles[0]!;
       writeFileSync(join(home, 'config.toml'), isolatedCodexConfig(existsSync(sourceConfig) ? readFileSync(sourceConfig, 'utf8') : ''), 'utf8');
-      this.copyCredential(userFiles[1]!, join(home, 'auth.json'));
-      if (!this.options.isolatedLaunch) refreshControllerCodexLogin(userFiles[1]!, join(home, 'auth.json'));
+      if (!login) this.copyCredential(userFiles[1]!, join(home, 'auth.json'));
     } else {
       for (const file of userFiles.slice(1)) this.copyCredential(file, join(home, file.endsWith('.credentials.json') ? '.credentials.json' : '.claude.json'));
     }
@@ -242,13 +242,16 @@ export class NativeControllerAdapter implements AgentAdapter {
     copyFileSync(source, destination); writeFileSync(marker, hash, 'utf8');
   }
   private async open(turn: AgentTurn, signature: string): Promise<ControllerSession> {
-    const home = this.controllerHome(turn);
-    if (this.options.agent === 'codex') return this.openCodex(turn, signature, home);
+    const login = this.options.agent === 'codex' && !this.options.isolatedLaunch
+      ? CodexLogin.open(this.sourceFiles()[1]!) : undefined;
+    const home = this.controllerHome(turn, login);
+    if (this.options.agent === 'codex') return this.openCodex(turn, signature, home, login);
     return this.openClaude(turn, signature, home);
   }
-  private async openCodex(turn: AgentTurn, signature: string, home: string): Promise<ControllerSession> {
+  private async openCodex(turn: AgentTurn, signature: string, home: string, login?: CodexLogin): Promise<ControllerSession> {
     const args = ['--listen', 'stdio://', ...codexControllerOverrides().flatMap(value => ['-c', value]), ...(turn.conversation.fastMode != null ? ['-c', 'features.fast_mode=true'] : [])];
     const env = { ...this.env, CODEX_HOME: home };
+    if (login) args.push('-c', 'cli_auth_credentials_store="ephemeral"');
     if (this.options.managedCodexRuntime) await ensureNativeAppServer(env);
     const launch = this.options.managedCodexRuntime ? codexSessionLaunch(args, env) : { command: this.command, args: ['app-server', ...args] };
     const transport = this.createTransport(launch.args, turn.conversation.cwd, env, launch.command);
@@ -259,6 +262,8 @@ export class NativeControllerAdapter implements AgentAdapter {
       await session.rpc!.request('initialize', { clientInfo: { name: 'discord_bridge_controller', version: '1' }, capabilities: { experimentalApi: true } }, 15000);
       session.rpc!.notify('initialized');
       if (this.signature(turn) !== signature) throw new Error('主控启动期间源配置已变化；本轮未提交。');
+      session.login = login;
+      await login?.attach(session.rpc!);
       session.metadataSource = this.metadataSource(turn.conversation.cwd);
       if (selectedEffort(turn)) session.effortCapability = await validateEffort(this, turn.conversation, selectedEffort(turn)!);
       const configured = await session.rpc!.request('config/read', { includeLayers: false, cwd: turn.conversation.cwd }, 15000);
@@ -310,6 +315,7 @@ export class NativeControllerAdapter implements AgentAdapter {
     }
   }
   private async handleCodexRequest(session: ControllerSession, message: JsonObject, params: JsonObject): Promise<void> {
+    if (session.login?.handle(session.rpc!, message)) return;
     if (message.method !== 'item/tool/call') { session.transport.write({ id: message.id, error: { code: -32601, message: 'Controller only accepts registered bridge management calls' } }); return; }
     try {
       if (session.active && params.threadId === session.nativeId && typeof params.turnId === 'string' && session.active.retiredNativeTurnIds.has(params.turnId)) {

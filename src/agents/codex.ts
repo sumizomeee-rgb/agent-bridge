@@ -42,14 +42,17 @@ export class CodexAdapter implements AgentAdapter {
     this.metadata.track(transport, readonly.cleanup);
     const rpc = new JsonRpcClient(transport);
     let success = false, primary: unknown;
+    const removeLogin = readonly.login && transport.onMessage(message => { readonly.login!.handle(rpc, message); });
     try {
-      await rpc.request('initialize', { clientInfo: { name: 'agent_bridge', version: '0.1.0' }, capabilities: { experimentalApi: false } }, 15_000);
+      await rpc.request('initialize', { clientInfo: { name: 'agent_bridge', version: '0.1.0' }, capabilities: { experimentalApi: !!readonly.login } }, 15_000);
       rpc.notify('initialized');
+      await readonly.login?.attach(rpc);
       const info = await readCodexModelInfo(rpc, cwd);
       success = true;
       return info;
     } catch (error) { primary = error; throw new MetadataProbeError(error, true); }
     finally {
+      removeLogin?.();
       rpc.close();
       if (success) this.metadata.complete(transport);
       else await this.metadata.failed(transport, primary);
@@ -124,6 +127,7 @@ export class CodexAdapter implements AgentAdapter {
     const removeMessage = transport.onMessage((message: JsonObject) => {
       if (typeof message.method !== 'string') return;
       if ('id' in message) {
+        if (readonly?.login?.handle(rpc, message)) return;
         // Never leave an unsupported server request waiting indefinitely.
         transport.write({ id: message.id, error: { code: -32601, message: 'This bridge does not support interactive server requests.' } });
         completed.reject(new Error(`Codex 请求交互操作，桥暂不支持：${message.method}`));
@@ -207,9 +211,10 @@ export class CodexAdapter implements AgentAdapter {
       if (turn.signal.aborted) { await cancel(); throw abortError(); }
       await rpc.request('initialize', {
         clientInfo: { name: 'agent_bridge', title: 'Agent Bridge', version: '0.1.0' },
-        capabilities: { experimentalApi: false },
+        capabilities: { experimentalApi: !!readonly?.login },
       });
       rpc.notify('initialized');
+      await readonly?.login?.attach(rpc);
       if (cancelled) throw abortError();
       // Read the effective configuration for every turn, including after a CC Switch change.
       // Resume directly by native ID rather than relying on the CLI's provider-filtered list.

@@ -1,3 +1,4 @@
+import { startNativeRuntimeUpdates } from '../agents/native-session.js';
 import { connect } from 'node:net';
 import { readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -14,6 +15,7 @@ export async function runRemoteCli(argv: string[]): Promise<void> {
   if (mode === '--serve') {
     ensureRemoteSemanticData(root);
     const daemon = new RemoteDaemon(root, loadRemoteConfig(root), { onMaintenanceStop: () => stop() }); await daemon.listen();
+    startNativeRuntimeUpdates(message => process.stderr.write(message + '\n'));
     const stop = () => { void daemon.close().then(() => process.exit(0), () => process.exit(2)); };
     process.once('SIGINT', stop); process.once('SIGTERM', stop);
     // This process is launched independently of SSH; stdout contains no IPC credential.

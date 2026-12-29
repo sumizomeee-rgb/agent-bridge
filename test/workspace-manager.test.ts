@@ -97,8 +97,11 @@ for (const argument of ['c', 'continue']) test(`/new ${argument} 只派一个历
   const f = fixture(t); await f.send('old', '旧目标：只调查，不能重装'); await f.ready();
   const before = f.inspect.getActive('owner')!; await f.send('new', '/new ' + argument); await until(() => f.children.turns.length === 1);
   const parent = f.inspect.getActive('owner')!, child = f.children.turns[0]!;
-  assert.notEqual(parent.id, before.id); assert.match(child.text, /只读桥提供的旧会话材料/);
-  assert.match(child.text, /README.md 与 MEMORY.md 由桥原文载入/); assert.doesNotMatch(child.text, /目标600–800/);
+  assert.notEqual(parent.id, before.id); assert.match(child.text, /^你是主控的历史续接助手/);
+  assert.equal(child.text.match(/source\.json/g)?.length, 1);
+  assert.equal(child.text.match(/仅返回严格 JSON/g)?.length, 1);
+  assert.match(child.text, /不提炼或继承长期用户偏好/);
+  assert.match(child.text, /README\.md 与 MEMORY\.md 由桥重新载入，以最新版本为准/); assert.doesNotMatch(child.text, /目标600–800/);
   assert.deepEqual(child.imagePaths, []); assert.equal(child.taskContextPath, undefined);
   const source = JSON.parse(readFileSync(join(f.config.dataDir, 'session-handoffs', parent.id, 'source.json'), 'utf8'));
   assert.ok(source.messages.some((m: { text: string }) => m.text.includes('不能重装')));
@@ -159,7 +162,9 @@ test('主动 /cwd 选择工程目录后，/new 与 /new c 都保留它，规则�
 for (const command of ['/new', '/new c']) for (const explicit of [false, true]) test(`运行时不推测迁移已保存的工作目录：${command} explicit=${explicit}`, async t => {
   const f = fixture(t), legacy = join(f.root, 'legacy'); mkdirSync(legacy);
   const old = f.inspect.createConversation('owner', 'codex', legacy, { controllerMode: true, cwdExplicit: explicit }); f.inspect.setActive('owner', old.id); f.inspect.setModel(old.id, 'gpt-6.1-sol');
+  const cancellation = t.mock.method(f.registry, 'cancelConversation');
   await f.send('new', command);
+  assert.deepEqual(cancellation.mock.calls.map(call => call.arguments), [[old.id]]);
   if (command === '/new c') { await until(() => f.children.turns.length === 1); f.children.finish(0); }
   await f.ready();
   assert.equal(f.inspect.getActive('owner')!.cwd, legacy);
